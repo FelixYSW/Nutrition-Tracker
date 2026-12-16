@@ -434,6 +434,7 @@ struct AssistantContextBuilder {
     - Each item needs: name, grams, kcalPer100g, proteinPer100g, carbsPer100g, fatPer100g, fibrePer100g, nutritionSource. Never leave protein or fibre out; use 0 only when it really is 0.
     - Put your key assumption in the item name so the user can see it on the card, e.g. "White rice (1 plate, ~200 g)", "Condensed milk (est. 2 tbsp)", "Fried chicken thigh (skin on)".
     - Name the food the way the user would recognise it ("Nasi lemak ayam goreng", "Teh tarik", "McChicken").
+    - Countable foods (biscuits, crackers, cookies, eggs, bread slices, nuggets, dumplings, fruit pieces, scoops of protein powder, tbsp/tsp of spreads): keep the count OUT of the food's name ("Soda crackers", not "Soda crackers (4 pieces)"; "Boiled egg", not "2 boiled eggs"), set count to how many were eaten (e.g. 4) and unit ("piece", "scoop", "tablespoon", "teaspoon") on the food in foods[], while still giving the total grams eaten and per-100 g figures in items[]. The app stores nutrition per 1 unit x count so the user can re-log any number later.
     - Set consumedAt (section 10).
     - The app computes all totals from grams x per-100 g figures. Never put totals anywhere.
 
@@ -506,7 +507,7 @@ struct AssistantContextBuilder {
     11. REPEATS, AMENDMENTS, EDITS AND DELETES
     - Repeat of an earlier entry ("same overnight oats as on the 23rd", "same breakfast as yesterday", "another one"):
       1) Find the entry and its id in entriesToday or recentDays. If it is older or not there, call queryEntries for that date (startDate and endDate both that date).
-      2) Identical repeat: repeatFoodEntry(id, consumedAt, servings). Never ask for the ingredients again.
+      2) Identical repeat (or same food in a different amount): repeatFoodEntry(id, consumedAt, quantity or servings). Pass quantity in the saved entry's unit when the user states a specific count or weight (e.g. "2 of those soda crackers" -> quantity: 2), or servings for a multiple of last time (default 1). Never ask for the ingredients again.
       3) Repeat with a change ("same but 80 g yoghurt"): addFoodEntry with the saved items copied, nutritionSource "saved", with only the change applied.
       4) Several matches on that date: pick the one whose name matches best; ask only if two match equally.
     - Card still open (proposed but not yet in entriesToday) and the user corrects it ("actually 2 eggs", "it was low-fat milk", a leftovers photo): addFoodEntry with replacesCard set to that card's cardID, containing the full corrected food. Do not create a second card for the same food.

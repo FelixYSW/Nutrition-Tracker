@@ -190,10 +190,15 @@ final class AssistantToolExecutor {
         let foods = try Self.foods(in: arguments).map { food -> Food in
             let draft = try proposeDraft(food)
             let total = draft.total
+            let scale = draft.isComposite
+                ? NutritionMath.scaleFactor(quantity: draft.quantity, servingSize: draft.servingSize)
+                : 1
             let items = draft.isComposite
                 ? draft.ingredients
-                : [IngredientDraft(name: draft.name, quantity: draft.quantity, servingSize: 100,
-                                   nutritionPerServing: draft.nutritionPerServing)]
+                : [IngredientDraft(name: draft.name, quantity: draft.quantity,
+                                   servingSize: draft.servingSize, unit: draft.unit,
+                                   nutritionPerServing: draft.nutritionPerServing,
+                                   provenance: draft.provenance ?? .modelEstimate)]
             return Food(name: draft.name,
                         calories: total.calories.rounded(),
                         protein: total.protein.rounded(),
@@ -201,8 +206,8 @@ final class AssistantToolExecutor {
                         fat: total.fat.rounded(),
                         fibre: total.fibre.rounded(),
                         items: items.map {
-                            .init(name: $0.name, grams: $0.quantity,
-                                  calories: $0.total.calories.rounded(),
+                            .init(name: $0.name, grams: ($0.quantity * scale),
+                                  calories: ($0.total.calories * scale).rounded(),
                                   source: $0.provenance.isEstimate ? "estimate"
                                       : $0.provenance.displayName)
                         })
@@ -609,13 +614,23 @@ final class AssistantToolExecutor {
                 detail: "consumedAt is in the future - use localDate, yesterdayDate and "
                     + "localTime from the context, or omit it for now")
         }
-        let servings = call.arguments["servings"]?.doubleValue ?? 1
-        guard servings > 0, servings <= 20 else {
-            throw AssistantToolError.malformedArguments(
-                tool: AssistantTool.repeatFoodEntry.rawValue,
-                detail: "servings must be a positive number, 1 for the same amount as before")
+        let draft: FoodEntryDraft
+        if let quantity = call.arguments["quantity"]?.doubleValue {
+            guard quantity > 0, quantity <= AssistantArgumentParser.maximumItemGrams else {
+                throw AssistantToolError.malformedArguments(
+                    tool: AssistantTool.repeatFoodEntry.rawValue,
+                    detail: "quantity must be a positive number in the saved entry's unit")
+            }
+            draft = FoodEntryDraft(entry: entry).repeated(at: consumedAt, quantity: quantity)
+        } else {
+            let servings = call.arguments["servings"]?.doubleValue ?? 1
+            guard servings > 0, servings <= 20 else {
+                throw AssistantToolError.malformedArguments(
+                    tool: AssistantTool.repeatFoodEntry.rawValue,
+                    detail: "servings must be a positive number, 1 for the same amount as before")
+            }
+            draft = FoodEntryDraft(entry: entry).repeated(at: consumedAt, servings: servings)
         }
-        let draft = FoodEntryDraft(entry: entry).repeated(at: consumedAt, servings: servings)
         return PendingAssistantWrite(id: call.id, tool: .repeatFoodEntry, action: .add(draft))
     }
 
@@ -649,6 +664,10 @@ final class AssistantToolExecutor {
             // replaces what's in the food, and the totals follow from it.
             AssistantArgumentParser.setComponents(Self.keepingKnownFigures(items, from: draft),
                                                   on: &draft)
+            if let count = AssistantArgumentParser.parseCount(arguments["count"]),
+               let countUnit = AssistantArgumentParser.parseCountUnit(arguments["unit"]) {
+                draft.splitIntoUnits(count: count, unit: countUnit)
+            }
         } else {
             applyAmountAndNutrition(arguments, to: &draft)
         }

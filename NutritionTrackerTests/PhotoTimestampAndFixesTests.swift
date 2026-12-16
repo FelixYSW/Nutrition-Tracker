@@ -189,6 +189,156 @@ final class PhotoTimestampAndFixesTests: XCTestCase {
         XCTAssertEqual(built.recentWeights?.last?.weightKg, 74.8)
     }
 
+    // MARK: - Flexible per-unit logging
+
+    func testCountableFoodAddStoresPerPieceAndPreservesTotal() throws {
+        let draft = try AssistantArgumentParser.parseAdd(arguments: [
+            "name": .string("Soda crackers"),
+            "count": .number(4),
+            "unit": .string("piece"),
+            "items": .array([.object([
+                "name": .string("Soda crackers"),
+                "grams": .number(15),
+                "kcalPer100g": .number(447),
+                "proteinPer100g": .number(9.3),
+                "carbsPer100g": .number(74.7),
+                "fatPer100g": .number(12),
+                "fibrePer100g": .number(2.7),
+                "nutritionSource": .string("label")
+            ])])
+        ])
+        XCTAssertFalse(draft.isComposite)
+        XCTAssertEqual(draft.unit, .piece)
+        XCTAssertEqual(draft.servingSize, 1)
+        XCTAssertEqual(draft.quantity, 4)
+        XCTAssertEqual(draft.provenance, .nutritionLabel)
+        XCTAssertEqual(draft.total.calories, 67.05, accuracy: 0.01)
+        XCTAssertEqual(draft.nutritionPerServing.calories, 67.05 / 4, accuracy: 0.01)
+
+        let onePiece = draft.repeated(at: .now, quantity: 1)
+        XCTAssertEqual(onePiece.quantity, 1)
+        XCTAssertEqual(onePiece.total.calories, 67.05 / 4, accuracy: 0.01)
+
+        let threePieces = draft.repeated(at: .now, quantity: 3)
+        XCTAssertEqual(threePieces.quantity, 3)
+        XCTAssertEqual(threePieces.total.calories, 67.05 * 0.75, accuracy: 0.01)
+    }
+
+    func testCountableFoodDefaultsToPieceAndIgnoresGramCountUnit() throws {
+        let defaulted = try AssistantArgumentParser.parseAdd(arguments: [
+            "name": .string("Boiled egg"),
+            "count": .number(2),
+            "items": .array([.object([
+                "name": .string("Boiled egg"),
+                "grams": .number(100),
+                "kcalPer100g": .number(155),
+                "proteinPer100g": .number(12.6),
+                "carbsPer100g": .number(1.1),
+                "fatPer100g": .number(10.6)
+            ])])
+        ])
+        XCTAssertEqual(defaulted.unit, .piece)
+        XCTAssertEqual(defaulted.servingSize, 1)
+        XCTAssertEqual(defaulted.quantity, 2)
+        XCTAssertEqual(defaulted.total.calories, 155, accuracy: 0.01)
+
+        let gramExplicit = try AssistantArgumentParser.parseAdd(arguments: [
+            "name": .string("White rice"),
+            "count": .number(2),
+            "unit": .string("gram"),
+            "items": .array([.object([
+                "name": .string("White rice"),
+                "grams": .number(150),
+                "kcalPer100g": .number(130),
+                "proteinPer100g": .number(2.7),
+                "carbsPer100g": .number(28.2),
+                "fatPer100g": .number(0.3)
+            ])])
+        ])
+        XCTAssertEqual(gramExplicit.unit, .gram)
+        XCTAssertEqual(gramExplicit.servingSize, 100)
+        XCTAssertEqual(gramExplicit.quantity, 150)
+    }
+
+    func testCompositeFoodSplitIntoUnitsPreservesTotalAndScales() {
+        var draft = FoodEntryDraft(
+            name: "Pork dumplings",
+            ingredients: [
+                IngredientDraft(name: "Wrapper", quantity: 80, servingSize: 100, unit: .gram,
+                                nutritionPerServing: Nutrition(calories: 250, protein: 8, carbs: 50, fat: 2)),
+                IngredientDraft(name: "Pork filling", quantity: 120, servingSize: 100, unit: .gram,
+                                nutritionPerServing: Nutrition(calories: 200, protein: 20, carbs: 2, fat: 12))
+            ]
+        )
+        let originalCalories = draft.total.calories
+        draft.splitIntoUnits(count: 4, unit: .piece)
+
+        XCTAssertEqual(draft.unit, .piece)
+        XCTAssertEqual(draft.servingSize, 1)
+        XCTAssertEqual(draft.quantity, 4)
+        XCTAssertEqual(draft.total.calories, originalCalories, accuracy: 0.01)
+        XCTAssertEqual(draft.ingredients[0].quantity, 20, accuracy: 0.01)
+        XCTAssertEqual(draft.ingredients[1].quantity, 30, accuracy: 0.01)
+
+        let twoDumplings = draft.repeated(at: .now, quantity: 2)
+        XCTAssertEqual(twoDumplings.total.calories, originalCalories / 2, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testRepeatFoodEntryWithExactQuantity() throws {
+        let context = TestSupport.makeContext()
+        let entry = FoodEntry(name: "Soda crackers",
+                              consumedAt: .now.addingTimeInterval(-3600),
+                              quantity: 4,
+                              servingSize: 1,
+                              unit: .piece,
+                              nutritionPerServing: Nutrition(calories: 17, protein: 0.35, carbs: 2.8, fat: 0.45))
+        context.insert(entry)
+        try context.save()
+
+        let executor = AssistantToolExecutor(context: context)
+        let outcome = executor.execute(AssistantToolCall(
+            id: "rep-1",
+            tool: .repeatFoodEntry,
+            arguments: ["id": .string(entry.id.uuidString), "quantity": .number(3)]
+        ))
+        guard case .awaitingConfirmation(let write) = outcome,
+              case .add(let draft) = write.action else {
+            return XCTFail("Expected add confirmation for repeatFoodEntry")
+        }
+        XCTAssertEqual(draft.unit, .piece)
+        XCTAssertEqual(draft.servingSize, 1)
+        XCTAssertEqual(draft.quantity, 3)
+        XCTAssertEqual(draft.total.calories, 51, accuracy: 0.01)
+    }
+
+    func testInferredCountAndCleanNameFromParenthetical() throws {
+        let crackers = try XCTUnwrap(FoodEntryDraft.inferredCountAndCleanName(from: "Soda crackers (4 pieces)"))
+        XCTAssertEqual(crackers.count, 4)
+        XCTAssertEqual(crackers.unit, .piece)
+        XCTAssertEqual(crackers.cleanName, "Soda crackers")
+
+        let whey = try XCTUnwrap(FoodEntryDraft.inferredCountAndCleanName(from: "Whey protein (2 scoops)"))
+        XCTAssertEqual(whey.count, 2)
+        XCTAssertEqual(whey.unit, .scoop)
+        XCTAssertEqual(whey.cleanName, "Whey protein")
+
+        XCTAssertNil(FoodEntryDraft.inferredCountAndCleanName(from: "Milo 3in1"))
+    }
+
+    func testPortionPresetsForCountableAndBulkUnits() {
+        let crackers = PortionPreset.presets(baseQuantity: 4, servingSize: 1, unit: .piece)
+        XCTAssertEqual(crackers.map(\.quantity), [1, 2, 3, 4])
+        XCTAssertEqual(crackers.map(\.label), ["1 pc", "2 pc", "3 pc", "4 pc"])
+
+        let nuggets = PortionPreset.presets(baseQuantity: 6, servingSize: 1, unit: .piece)
+        XCTAssertEqual(nuggets.map(\.quantity), [1, 2, 3, 6])
+
+        let rice = PortionPreset.presets(baseQuantity: 150, servingSize: 100, unit: .gram)
+        XCTAssertEqual(rice.map(\.quantity), [75, 150, 225, 300])
+        XCTAssertEqual(rice.map(\.label), ["\u{00BD}\u{00D7}", "1\u{00D7}", "1\u{00BD}\u{00D7}", "2\u{00D7}"])
+    }
+
     // MARK: - Helpers
 
     private func makeJPEG(exifDateTimeOriginal: String?, offset: String?) throws -> Data {

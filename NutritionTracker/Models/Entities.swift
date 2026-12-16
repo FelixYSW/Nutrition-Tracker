@@ -324,6 +324,11 @@ final class FoodEntry {
         nutritionForOneServing * NutritionMath.scaleFactor(quantity: quantity, servingSize: servingSize)
     }
 
+    /// Nutrition if `newQuantity` (in `unit`) were eaten instead of `quantity`.
+    func total(forQuantity newQuantity: Double) -> Nutrition {
+        nutritionForOneServing * NutritionMath.scaleFactor(quantity: newQuantity, servingSize: servingSize)
+    }
+
     func touch() { updatedAt = .now }
 }
 

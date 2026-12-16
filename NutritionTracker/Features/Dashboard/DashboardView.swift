@@ -373,9 +373,11 @@ struct EditEntrySheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft: FoodEntryDraft
+    private let onDeleted: (() -> Void)?
 
-    init(draft: FoodEntryDraft) {
+    init(draft: FoodEntryDraft, onDeleted: (() -> Void)? = nil) {
         _draft = State(initialValue: draft)
+        self.onDeleted = onDeleted
     }
 
     var body: some View {
@@ -406,6 +408,7 @@ struct EditEntrySheet: View {
             Haptics.success()
         }
         dismiss()
+        onDeleted?()
     }
 
     private func save() {

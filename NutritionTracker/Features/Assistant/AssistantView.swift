@@ -947,9 +947,10 @@ struct AssistantConfirmationCard: View {
                     Text(draft.name)
                         .font(.system(.body, design: .rounded).weight(.bold))
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("\(AppFormatters.quantity(draft.quantity, unit: draft.unit)) \(draft.unit.shortLabel)")
+                    Text(draftAmountSubtitle(draft))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
                 Spacer(minLength: 4)
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -1015,6 +1016,15 @@ struct AssistantConfirmationCard: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private func draftAmountSubtitle(_ draft: FoodEntryDraft) -> String {
+        let base = "\(AppFormatters.quantity(draft.quantity, unit: draft.unit)) \(draft.unit.shortLabel)"
+        guard draft.unit.isCountable, draft.servingSize == 1, draft.quantity != 1 else {
+            return base
+        }
+        let perUnit = AppFormatters.amount(draft.nutritionForOneServing.calories)
+        return "\(base) \u{00B7} \(perUnit) kcal / \(draft.unit.shortLabel)"
     }
 
     private func sourcePill(_ title: String, tint: Color, text: Color) -> some View {
