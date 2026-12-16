@@ -2,12 +2,16 @@ import SwiftUI
 import SwiftData
 import PhotosUI
 import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Assistant chat, one of the five destinations in the floating tab bar
 /// (spec section 29A).
 struct AssistantView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(AppRouter.self) private var router
     /// The message box, so a suggestion like "Log my lunch" can open the
     /// keyboard with the sentence started.
@@ -22,6 +26,8 @@ struct AssistantView: View {
     @State private var cameraProblem: String?
     @State private var attachmentProblem: String?
     @State private var isShowingHistory = false
+    @State private var copiedMessageID: UUID?
+    @State private var copyFeedbackTask: Task<Void, Never>?
     // Chat scrolling: whether the end of the chat is on screen, and whether
     // new content should keep it there (off once the user scrolls away).
     @State private var isAtBottom = true
@@ -42,7 +48,8 @@ struct AssistantView: View {
             .toolbar(.hidden, for: .navigationBar)
             .keyboardDismissControls()
             .fullScreenCover(item: $viewingPhoto) { photo in
-                PhotoViewer(images: photo.images, startIndex: photo.index)
+                PhotoViewer(images: photo.images, startIndex: photo.index,
+                            onDismiss: closePhotoViewer)
             }
             .alert("Camera unavailable", isPresented: Binding(
                 get: { cameraProblem != nil },
@@ -80,7 +87,11 @@ struct AssistantView: View {
             if viewModel == nil {
                 viewModel = AssistantViewModel.make(context: context)
             }
+            viewModel?.reduceMotion = reduceMotion
             handleRequest()
+        }
+        .onChange(of: reduceMotion) { _, newValue in
+            viewModel?.reduceMotion = newValue
         }
         .onChange(of: router.assistantRequest) { _, _ in handleRequest() }
         // Leaving the app mid-chat still keeps it in history.
@@ -106,15 +117,17 @@ struct AssistantView: View {
     /// Title and chat buttons, pinned above the conversation.
     private func header(viewModel: AssistantViewModel) -> some View {
         PageHeader(title: "Assistant") {
-            HStack(spacing: 10) {
-                GlassIconButton(systemImage: "clock.arrow.circlepath", label: "Past chats") {
-                    isShowingHistory = true
+            AppGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    GlassIconButton(systemImage: "clock.arrow.circlepath", label: "Past chats") {
+                        isShowingHistory = true
+                    }
+                    GlassIconButton(systemImage: "square.and.pencil", label: "New chat") {
+                        withAnimation(.snappy) { viewModel.startNewConversation() }
+                    }
+                    .disabled(viewModel.messages.isEmpty)
+                    .opacity(viewModel.messages.isEmpty ? 0.35 : 1)
                 }
-                GlassIconButton(systemImage: "square.and.pencil", label: "New chat") {
-                    withAnimation(.snappy) { viewModel.startNewConversation() }
-                }
-                .disabled(viewModel.messages.isEmpty)
-                .opacity(viewModel.messages.isEmpty ? 0.35 : 1)
             }
         }
         .padding(.horizontal, AppTheme.cardPadding + 4)
@@ -184,8 +197,10 @@ struct AssistantView: View {
                 } label: {
                     Image(systemName: "arrow.down")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AppTheme.ink)
                         .frame(width: 38, height: 38)
                         .appGlass(in: Circle(), interactive: true)
+                        .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 }
@@ -319,7 +334,7 @@ struct AssistantView: View {
             VStack(alignment: .trailing, spacing: 6) {
                 if !images.isEmpty {
                     SentPhotos(images: images) { index in
-                        viewingPhoto = ViewedPhoto(images: images, index: index)
+                        openPhotoViewer(images: images, index: index)
                     }
                 }
                 if !text.isEmpty {
@@ -333,6 +348,14 @@ struct AssistantView: View {
                             style: .continuous))
                         .foregroundStyle(AppTheme.onAccent)
                         .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .contextMenu {
+                            Button("Copy", systemImage: "doc.on.doc") {
+                                copyMessage(text, id: message.id)
+                            }
+                        }
+
+                    copyButton(text: text, id: message.id)
                 }
             }
             .padding(.leading, 40)
@@ -350,22 +373,33 @@ struct AssistantView: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
 
         case .assistant(let text):
-            MarkdownText(viewModel.displayedText(text, for: message.id))
-                .font(.body)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(AppTheme.cardBackground, in: UnevenRoundedRectangle(
-                    topLeadingRadius: 22, bottomLeadingRadius: 6,
-                    bottomTrailingRadius: 22, topTrailingRadius: 22,
-                    style: .continuous))
-                .overlay(UnevenRoundedRectangle(
-                    topLeadingRadius: 22, bottomLeadingRadius: 6,
-                    bottomTrailingRadius: 22, topTrailingRadius: 22,
-                    style: .continuous)
-                    .stroke(AppTheme.cardBorder, lineWidth: 1))
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 4) {
+                MarkdownText(viewModel.displayedText(text, for: message.id))
+                    .font(.body)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AppTheme.cardBackground, in: UnevenRoundedRectangle(
+                        topLeadingRadius: 22, bottomLeadingRadius: 6,
+                        bottomTrailingRadius: 22, topTrailingRadius: 22,
+                        style: .continuous))
+                    .overlay(UnevenRoundedRectangle(
+                        topLeadingRadius: 22, bottomLeadingRadius: 6,
+                        bottomTrailingRadius: 22, topTrailingRadius: 22,
+                        style: .continuous)
+                        .stroke(AppTheme.cardBorder, lineWidth: 1))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .contextMenu {
+                        Button("Copy", systemImage: "doc.on.doc") {
+                            copyMessage(text, id: message.id)
+                        }
+                    }
+
+                if viewModel.revealingMessageID != message.id {
+                    copyButton(text: text, id: message.id)
+                }
+            }
 
         case .proposal(let write):
             // Only render as actionable while it is still the pending one.
@@ -379,7 +413,7 @@ struct AssistantView: View {
         case .proposalResolved(let summary, let confirmed):
             HStack(spacing: 6) {
                 Image(systemName: confirmed ? "checkmark.circle.fill" : "xmark.circle")
-                    .foregroundStyle(confirmed ? .green : .secondary)
+                    .foregroundStyle(confirmed ? AppTheme.within : .secondary)
                     .accessibilityHidden(true)
                 Text(summary)
                     .font(.footnote)
@@ -412,10 +446,42 @@ struct AssistantView: View {
         }
     }
 
+    private func copyButton(text: String, id: UUID) -> some View {
+        let isCopied = copiedMessageID == id
+        return Button {
+            copyMessage(text, id: id)
+        } label: {
+            Label(isCopied ? "Copied" : "Copy",
+                  systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(isCopied ? AppTheme.within : .secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isCopied ? "Copied message" : "Copy message")
+    }
+
+    private func copyMessage(_ text: String, id: UUID) {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
+        Haptics.selection()
+        copiedMessageID = id
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            guard !Task.isCancelled else { return }
+            if copiedMessageID == id { copiedMessageID = nil }
+        }
+    }
+
     /// One rounded box holding the attached photos and the text, with attach
     /// on the left and send on the right - the layout Claude and ChatGPT use.
     private func composer(viewModel: AssistantViewModel) -> some View {
-        VStack(spacing: 8) {
+        @Bindable var bindable = viewModel
+        return VStack(spacing: 8) {
             if !viewModel.pendingWrites.isEmpty {
                 HStack(spacing: 8) {
                     Text(viewModel.pendingWrites.count > 1
@@ -474,8 +540,7 @@ struct AssistantView: View {
                     }
 
                     TextField(placeholder(for: viewModel),
-                              text: Binding(get: { viewModel.composerText },
-                                            set: { viewModel.composerText = $0 }),
+                              text: $bindable.composerText,
                               axis: .vertical)
                         .lineLimit(1...5)
                         .focused($isComposerFocused)
@@ -546,7 +611,23 @@ struct AssistantView: View {
         let loaded = viewModel.attachments.filter { $0.data != nil && $0.fileName == nil }
         guard let index = loaded.firstIndex(where: { $0.id == attachment.id }) else { return }
         KeyboardDismissal.keepOpen()
-        viewingPhoto = ViewedPhoto(images: loaded.compactMap(\.data), index: index)
+        openPhotoViewer(images: loaded.compactMap(\.data), index: index)
+    }
+
+    private func openPhotoViewer(images: [Data], index: Int) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            viewingPhoto = ViewedPhoto(images: images, index: index)
+        }
+    }
+
+    private func closePhotoViewer() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            viewingPhoto = nil
+        }
     }
 
     private func attachmentStrip(viewModel: AssistantViewModel) -> some View {
@@ -558,7 +639,22 @@ struct AssistantView: View {
                             if let name = attachment.fileName {
                                 FileChip(name: name, isLoading: attachment.data == nil)
                             } else if let data = attachment.data {
-                                AttachmentImage(data: data)
+                                ZStack(alignment: .bottom) {
+                                    AttachmentImage(data: data)
+                                    if let capturedAt = attachment.capturedAt {
+                                        Text(Self.photoTimestampBadge(capturedAt))
+                                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 2)
+                                            .frame(maxWidth: .infinity)
+                                            .background(Color.black.opacity(0.62))
+                                            .accessibilityLabel("Taken \(ChatHistoryView.lastMessageLabel(capturedAt))")
+                                    }
+                                }
                             } else {
                                 ZStack {
                                     AppTheme.subtleFill
@@ -602,6 +698,15 @@ struct AssistantView: View {
         .animation(.snappy, value: viewModel.attachments)
     }
 
+    /// Short caption on a thumbnail: "12:45 PM" for today, "14 Dec" for earlier days.
+    private static func photoTimestampBadge(_ date: Date, now: Date = .now,
+                                            calendar: Calendar = .autoupdatingCurrent) -> String {
+        if calendar.isDate(date, inSameDayAs: now) {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        return AppFormatters.shortDay.string(from: date)
+    }
+
     private func placeholder(for viewModel: AssistantViewModel) -> String {
         let attachments = viewModel.attachments
         if attachments.isEmpty { return "Ask anything about your nutrition" }
@@ -617,6 +722,10 @@ struct AssistantView: View {
     #if canImport(UIKit)
     /// Opens the camera, or explains why it can't (spec section 34).
     private func openCamera() {
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            cameraProblem = "This device doesn't have a camera available. You can pick a photo from your library instead."
+            return
+        }
         if let explanation = CameraPermission.current().explanation {
             cameraProblem = explanation
         } else {
@@ -626,9 +735,10 @@ struct AssistantView: View {
 
     private func attach(_ image: UIImage, to viewModel: AssistantViewModel) {
         guard let id = viewModel.beginAttachment() else { return }
+        let capturedAt = Date.now
         Task {
             let data = await Self.downsized(image)
-            viewModel.finishAttachment(id: id, data: data)
+            viewModel.finishAttachment(id: id, data: data, capturedAt: capturedAt)
         }
     }
 
@@ -637,6 +747,16 @@ struct AssistantView: View {
     private static func downsized(_ image: UIImage) async -> Data? {
         await Task.detached(priority: .userInitiated) {
             ImagePreparer.assistantJPEG(from: image)
+        }.value
+    }
+
+    /// Extracts EXIF capture time from raw library bytes before single-pass
+    /// ImageIO downsampling strips metadata.
+    private static func preparedPhoto(from data: Data) async -> (data: Data?, capturedAt: Date?) {
+        await Task.detached(priority: .userInitiated) {
+            let capturedAt = ImageMetadata.captureDate(from: data)
+            let resized = ImagePreparer.assistantJPEG(from: data)
+            return (resized, capturedAt)
         }.value
     }
     #else
@@ -675,16 +795,18 @@ struct AssistantView: View {
         guard let id = viewModel.beginAttachment() else { return }
         Task {
             var result: Data?
+            var capturedAt: Date?
             if let data = try? await item.loadTransferable(type: Data.self) {
                 #if canImport(UIKit)
-                if let image = UIImage(data: data) {
-                    result = await Self.downsized(image)
-                }
+                let prepared = await Self.preparedPhoto(from: data)
+                result = prepared.data
+                capturedAt = prepared.capturedAt
                 #else
+                capturedAt = ImageMetadata.captureDate(from: data)
                 result = data
                 #endif
             }
-            viewModel.finishAttachment(id: id, data: result)
+            viewModel.finishAttachment(id: id, data: result, capturedAt: capturedAt)
         }
     }
 }
@@ -844,9 +966,10 @@ struct AssistantConfirmationCard: View {
                     Text(draft.name)
                         .font(.system(.body, design: .rounded).weight(.bold))
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("\(AppFormatters.quantity(draft.quantity, unit: draft.unit)) \(draft.unit.shortLabel)")
+                    Text(draftAmountSubtitle(draft))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
                 Spacer(minLength: 4)
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -877,7 +1000,7 @@ struct AssistantConfirmationCard: View {
                         GridRow(alignment: .firstTextBaseline) {
                             Text(item.name)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                            Text("\(AppFormatters.amount(item.quantity)) g")
+                            Text("\(AppFormatters.quantity(item.quantity, unit: item.unit)) \(item.unit.shortLabel)")
                                 .gridColumnAlignment(.trailing)
                             Text("\(AppFormatters.amount(item.total.calories)) kcal")
                                 .gridColumnAlignment(.trailing)
@@ -903,12 +1026,24 @@ struct AssistantConfirmationCard: View {
                     }
                 }
             }
-            Text(!draft.ingredients.isEmpty && draft.ingredients.allSatisfy(\.provenance.isDeclared)
+            let isDeclared = draft.ingredients.isEmpty
+                ? (draft.provenance?.isDeclared == true)
+                : draft.ingredients.allSatisfy(\.provenance.isDeclared)
+            Text(isDeclared
                  ? "Figures from the label. You can edit this entry afterwards."
                  : "Figures are estimates. You can edit this entry afterwards.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private func draftAmountSubtitle(_ draft: FoodEntryDraft) -> String {
+        let base = "\(AppFormatters.quantity(draft.quantity, unit: draft.unit)) \(draft.unit.shortLabel)"
+        guard draft.unit.isCountable, draft.servingSize == 1, draft.quantity != 1 else {
+            return base
+        }
+        let perUnit = AppFormatters.amount(draft.nutritionForOneServing.calories)
+        return "\(base) \u{00B7} \(perUnit) kcal / \(draft.unit.shortLabel)"
     }
 
     private func sourcePill(_ title: String, tint: Color, text: Color) -> some View {
@@ -923,18 +1058,35 @@ struct AssistantConfirmationCard: View {
 
 // MARK: - Photo attachments
 
-/// A photo from the chat, filling its frame.
+/// A photo from the chat, filling its frame. Decodes once off the main thread
+/// so scrolling or word-by-word reply reveal does not re-decode JPEG bytes on
+/// every view update.
 struct AttachmentImage: View {
     let data: Data
 
+    #if canImport(UIKit)
+    @State private var decoded: UIImage?
+    #endif
+
     var body: some View {
         #if canImport(UIKit)
-        if let image = UIImage(data: data) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-        } else {
-            placeholder
+        Group {
+            if let decoded {
+                Image(uiImage: decoded)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                placeholder
+            }
+        }
+        .task(id: data) {
+            let bytes = data
+            let image = await Task.detached(priority: .userInitiated) {
+                ImagePreparer.downsampledImage(from: bytes, maxPixelSize: 600) ?? UIImage(data: bytes)
+            }.value
+            if !Task.isCancelled {
+                decoded = image
+            }
         }
         #else
         placeholder
@@ -975,35 +1127,79 @@ struct FileChip: View {
     }
 }
 
-/// Photos in a sent message: one shown large, several as a two-column grid of
-/// squares, right-aligned like the rest of the user's message.
+/// Photos in a sent message: one shown large, several as a balanced right-aligned
+/// collage of rows of 2 and 3 so there are no awkward single-tile gaps above the
+/// user's message bubble.
 struct SentPhotos: View {
     let images: [Data]
     let onOpen: (Int) -> Void
 
+    private static let collageWidth: CGFloat = 264
+    private static let gutter: CGFloat = 3
+
+    /// Partitions `count` photos into balanced rows of 2 and 3 with no orphan
+    /// single-photo row (e.g. 5 -> [2, 3], 7 -> [2, 2, 3], 9 -> [3, 3, 3]).
+    nonisolated static func rowSizes(for count: Int) -> [Int] {
+        guard count > 1 else { return count == 1 ? [1] : [] }
+        switch count % 3 {
+        case 0:
+            return Array(repeating: 3, count: count / 3)
+        case 2:
+            return [2] + Array(repeating: 3, count: (count - 2) / 3)
+        default:
+            return [2, 2] + Array(repeating: 3, count: (count - 4) / 3)
+        }
+    }
+
+    private var rowRanges: [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        var start = 0
+        for size in Self.rowSizes(for: images.count) {
+            let end = min(start + size, images.count)
+            ranges.append(start..<end)
+            start = end
+        }
+        return ranges
+    }
+
     var body: some View {
         if images.count == 1, let only = images.first {
             Button { onOpen(0) } label: {
-                AttachmentImage(data: only)
-                    .frame(maxWidth: 220, maxHeight: 280)
+                Color.clear
+                    .frame(width: 220, height: 220)
+                    .overlay { AttachmentImage(data: only) }
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Attached photo. Opens full screen.")
         } else {
-            let columns = [GridItem(.fixed(108), spacing: 6), GridItem(.fixed(108), spacing: 6)]
-            LazyVGrid(columns: columns, alignment: .trailing, spacing: 6) {
-                ForEach(images.indices, id: \.self) { index in
-                    Button { onOpen(index) } label: {
-                        AttachmentImage(data: images[index])
-                            .frame(width: 108, height: 108)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            let rows = rowRanges
+            VStack(spacing: Self.gutter) {
+                ForEach(rows.indices, id: \.self) { rowIndex in
+                    let range = rows[rowIndex]
+                    let rowHeight: CGFloat = range.count == 2
+                        ? (rows.count == 1 ? 130 : 112)
+                        : 86
+                    HStack(spacing: Self.gutter) {
+                        ForEach(range, id: \.self) { index in
+                            Button { onOpen(index) } label: {
+                                Color.clear
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: rowHeight)
+                                    .overlay { AttachmentImage(data: images[index]) }
+                                    .clipped()
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Photo \(index + 1) of \(images.count). Opens full screen.")
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Photo \(index + 1) of \(images.count). Opens full screen.")
                 }
             }
-            .fixedSize()
+            .frame(width: Self.collageWidth)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
     }
 }
@@ -1016,56 +1212,128 @@ struct ViewedPhoto: Identifiable {
 }
 
 /// Full-screen view of photos: swipe between them, pinch or double-tap to
-/// zoom. The chat is only just visible behind a dark shade. Closes with the
-/// x button or by dragging the photo down; tapping the shade does nothing.
+/// zoom. The dark backdrop stays edge-to-edge and fades smoothly to zero
+/// during drag and dismissal so no overlay edge ever slides across the screen.
 struct PhotoViewer: View {
     let images: [Data]
     let startIndex: Int
+    var onDismiss: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var selection = 0
     /// How far the photo has been dragged down; fades the shade as it goes.
     @State private var dragOffset: CGFloat = 0
+    @State private var isPresented = false
+    @State private var isDismissing = false
+    @State private var dismissingFromDrag = false
 
-    /// Shade opacity: nearly opaque, lighter as the photo is pulled away.
+    /// Pulled further than this, or flicked down, and the photo closes.
+    private static let closeDistance: CGFloat = 120
+
+    /// Shade opacity: fades seamlessly between 0 and 0.95 with zero hard floor.
     private var shadeOpacity: Double {
-        0.95 * max(0.25, 1 - Double(dragOffset) / 600)
+        guard isPresented, !isDismissing else { return 0 }
+        let progress = min(1, max(0, Double(dragOffset) / 360))
+        return 0.95 * (1 - progress)
+    }
+
+    private var photoScale: CGFloat {
+        if !isPresented || (isDismissing && !dismissingFromDrag) { return 0.94 }
+        return max(0.88, 1 - dragOffset / 2400)
+    }
+
+    private var photoOpacity: Double {
+        if !isPresented || (isDismissing && !dismissingFromDrag) { return 0 }
+        return 1
+    }
+
+    private var closeButtonOpacity: Double {
+        guard isPresented, !isDismissing else { return 0 }
+        return max(0, 1 - Double(dragOffset) / 80)
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            // Near-black (never pure #000), only slightly see-through.
-            Color(hex: 0x141311)
-                .opacity(shadeOpacity)
-                .ignoresSafeArea()
+        GeometryReader { geometry in
+            let fullHeight = geometry.size.height
+                + geometry.safeAreaInsets.top
+                + geometry.safeAreaInsets.bottom
 
-            TabView(selection: $selection) {
-                ForEach(images.indices, id: \.self) { index in
-                    ZoomablePhoto(data: images[index],
-                                  dragOffset: $dragOffset,
-                                  onClose: { dismiss() })
-                        .tag(index)
+            ZStack(alignment: .topTrailing) {
+                // Edge-to-edge shade that never translates; fades smoothly to 0.
+                Color(hex: 0x141311)
+                    .opacity(shadeOpacity)
+                    .ignoresSafeArea()
+
+                TabView(selection: $selection) {
+                    ForEach(images.indices, id: \.self) { index in
+                        ZoomablePhoto(
+                            data: images[index],
+                            onDragChanged: { distance in
+                                guard !isDismissing else { return }
+                                dragOffset = max(0, distance)
+                            },
+                            onDragEnded: { distance, velocity in
+                                guard !isDismissing else { return }
+                                if distance > Self.closeDistance || velocity > 900 {
+                                    animatedClose(offscreenDistance: fullHeight, fromDrag: true)
+                                } else {
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                                        dragOffset = 0
+                                    }
+                                }
+                            },
+                            onClose: {
+                                animatedClose(offscreenDistance: fullHeight, fromDrag: false)
+                            })
+                            .tag(index)
+                    }
                 }
-            }
-            .tabViewStyle(.page(indexDisplayMode: images.count > 1 ? .automatic : .never))
-            .ignoresSafeArea()
+                .tabViewStyle(.page(indexDisplayMode: images.count > 1 ? .automatic : .never))
+                .ignoresSafeArea()
+                .scaleEffect(photoScale)
+                .offset(y: dragOffset)
+                .opacity(photoOpacity)
 
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(Color(hex: 0xF6F4EF))
-                    .frame(width: 44, height: 44)
-                    .background(.ultraThinMaterial, in: Circle())
+                Button {
+                    animatedClose(offscreenDistance: fullHeight, fromDrag: false)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Color(hex: 0xF6F4EF))
+                        .frame(width: 44, height: 44)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .padding()
+                .opacity(closeButtonOpacity)
+                .accessibilityLabel("Close")
             }
-            .padding()
-            .opacity(dragOffset > 0 ? 0 : 1)
-            .accessibilityLabel("Close")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         // Our own shade replaces the cover's opaque background.
         .presentationBackground(.clear)
-        .onAppear { selection = min(max(startIndex, 0), max(images.count - 1, 0)) }
+        .onAppear {
+            selection = min(max(startIndex, 0), max(images.count - 1, 0))
+            withAnimation(.easeOut(duration: 0.2)) {
+                isPresented = true
+            }
+        }
+    }
+
+    private func animatedClose(offscreenDistance: CGFloat, fromDrag: Bool) {
+        guard !isDismissing else { return }
+        dismissingFromDrag = fromDrag
+        withAnimation(.easeOut(duration: 0.22)) {
+            isDismissing = true
+            if fromDrag {
+                dragOffset = max(dragOffset, max(offscreenDistance, 600))
+            }
+        } completion: {
+            if let onDismiss {
+                onDismiss()
+            } else {
+                dismiss()
+            }
+        }
     }
 }
 
@@ -1075,28 +1343,17 @@ struct PhotoViewer: View {
 /// Not zoomed, a drag down closes it; a tap on the space around it does not.
 struct ZoomablePhoto: View {
     let data: Data
-    @Binding var dragOffset: CGFloat
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: (CGFloat, CGFloat) -> Void
     let onClose: () -> Void
-
-    /// Pulled further than this, or flicked down, and the photo closes.
-    private let closeDistance: CGFloat = 120
 
     var body: some View {
         #if canImport(UIKit)
         if let image = UIImage(data: data) {
             ZoomableImageView(
                 image: image,
-                onDismissDrag: { distance in dragOffset = max(0, distance) },
-                onDismissDragEnd: { distance, velocity in
-                    if distance > closeDistance || velocity > 900 {
-                        onClose()
-                    } else {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                            dragOffset = 0
-                        }
-                    }
-                })
-                .offset(y: dragOffset)
+                onDismissDrag: onDragChanged,
+                onDismissDragEnd: onDragEnded)
                 .ignoresSafeArea()
                 .accessibilityElement()
                 .accessibilityLabel("Photo")
@@ -1274,15 +1531,34 @@ enum BottomEdgeTracker {
                           topInset: CGFloat, bottomInset: CGFloat) -> Bool {
         contentHeight + topInset + bottomInset > containerHeight + 1
     }
+
+    /// Highest valid vertical content offset for the scroll view.
+    static func maxOffsetY(contentHeight: CGFloat, containerHeight: CGFloat,
+                           topInset: CGFloat, bottomInset: CGFloat) -> CGFloat {
+        max(-topInset, contentHeight + bottomInset - containerHeight)
+    }
+
+    /// True when the viewport is parked past the end of the content (leaving
+    /// an empty blank gap below the last message after cards collapse or lazy
+    /// rows shrink) and needs clamping back into bounds.
+    static func isOverscrolledPastBottom(visibleMinY: CGFloat, visibleMaxY: CGFloat,
+                                         contentHeight: CGFloat, containerHeight: CGFloat,
+                                         topInset: CGFloat, bottomInset: CGFloat) -> Bool {
+        guard containerHeight > 0 else { return false }
+        if overflows(contentHeight: contentHeight, containerHeight: containerHeight,
+                     topInset: topInset, bottomInset: bottomInset) {
+            return visibleMaxY - bottomInset > contentHeight + 2
+        }
+        return visibleMinY > -topInset + 2
+    }
 }
 
 /// The chat's scroll view on iOS 18+.
 ///
-/// Scrolls with `ScrollPosition.scrollTo(edge: .bottom)`, which goes to the
-/// true end of the content however the lazy rows were estimated, rather than
-/// to a marker row that may not have been laid out yet. New content is
-/// followed by watching the content height, and only while the chat is
-/// taller than the screen - so a short chat never jumps as a reply appears.
+/// Tracks scroll geometry to follow growing replies smoothly, auto-clamps
+/// whenever shrinking content (e.g. resolved confirmation cards) leaves the
+/// viewport stuck past the end of the chat, and uses a smooth, interruptible
+/// glide when jumping to the bottom.
 @available(iOS 18, *)
 private struct FollowingScrollView<Content: View>: View {
     @Binding var isAtBottom: Bool
@@ -1292,16 +1568,22 @@ private struct FollowingScrollView<Content: View>: View {
     @ViewBuilder let content: Content
 
     @State private var position = ScrollPosition(edge: .bottom)
-    @State private var overflows = false
-    /// True while the animated jump to the end runs. Rows measured on the way
-    /// change the content height, and snapping to the end for each of those
-    /// cut into the animation and made it stutter.
-    @State private var isJumping = false
+    @State private var latestMetrics = Metrics()
+    @State private var scrollPhase: ScrollPhase = .idle
+    @State private var jumpGeneration = 0
+    @State private var activeJumpGeneration: Int?
+
+    private var isJumping: Bool { activeJumpGeneration != nil }
+    private var isUserTouching: Bool {
+        scrollPhase == .interacting || scrollPhase == .tracking
+    }
 
     private struct Metrics: Equatable {
-        var atBottom: Bool
-        var overflows: Bool
-        var contentHeight: CGFloat
+        var atBottom: Bool = true
+        var overflows: Bool = false
+        var isOverscrolled: Bool = false
+        var contentHeight: CGFloat = 0
+        var maxOffsetY: CGFloat = 0
     }
 
     var body: some View {
@@ -1313,43 +1595,96 @@ private struct FollowingScrollView<Content: View>: View {
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .scrollPosition($position)
         .onScrollGeometryChange(for: Metrics.self) { geometry in
-            Metrics(atBottom: BottomEdgeTracker.isAtBottom(
-                        visibleMaxY: geometry.visibleRect.maxY,
-                        contentHeight: geometry.contentSize.height,
-                        bottomInset: geometry.contentInsets.bottom),
-                    overflows: BottomEdgeTracker.overflows(
-                        contentHeight: geometry.contentSize.height,
-                        containerHeight: geometry.containerSize.height,
-                        topInset: geometry.contentInsets.top,
-                        bottomInset: geometry.contentInsets.bottom),
-                    contentHeight: geometry.contentSize.height)
+            let contentHeight = geometry.contentSize.height
+            let containerHeight = geometry.containerSize.height
+            let topInset = geometry.contentInsets.top
+            let bottomInset = geometry.contentInsets.bottom
+            return Metrics(
+                atBottom: BottomEdgeTracker.isAtBottom(
+                    visibleMaxY: geometry.visibleRect.maxY,
+                    contentHeight: contentHeight,
+                    bottomInset: bottomInset),
+                overflows: BottomEdgeTracker.overflows(
+                    contentHeight: contentHeight,
+                    containerHeight: containerHeight,
+                    topInset: topInset,
+                    bottomInset: bottomInset),
+                isOverscrolled: BottomEdgeTracker.isOverscrolledPastBottom(
+                    visibleMinY: geometry.visibleRect.minY,
+                    visibleMaxY: geometry.visibleRect.maxY,
+                    contentHeight: contentHeight,
+                    containerHeight: containerHeight,
+                    topInset: topInset,
+                    bottomInset: bottomInset),
+                contentHeight: contentHeight,
+                maxOffsetY: BottomEdgeTracker.maxOffsetY(
+                    contentHeight: contentHeight,
+                    containerHeight: containerHeight,
+                    topInset: topInset,
+                    bottomInset: bottomInset))
         } action: { old, new in
-            overflows = new.overflows
+            latestMetrics = new
             if new.atBottom != isAtBottom { isAtBottom = new.atBottom }
+
+            // If content shrank (e.g. confirmation buttons collapsed) while
+            // idle and left the viewport stranded in empty space past the end,
+            // smoothly pull it back into bounds without requiring a swipe.
+            if new.isOverscrolled, scrollPhase == .idle, !isJumping {
+                withAnimation(.smooth(duration: 0.25)) {
+                    position.scrollTo(edge: new.overflows ? .bottom : .top)
+                }
+                return
+            }
+
             // The content changed height while following - a reply grew, a
-            // row was added, or estimated rows were measured and came out
-            // shorter: keep exactly at the end, with no gap below it.
-            if new.contentHeight != old.contentHeight, isFollowing, new.overflows, !isJumping {
+            // row was added, or estimated rows were measured: keep at the end.
+            if new.contentHeight != old.contentHeight, isFollowing,
+               new.overflows, !isJumping, !isUserTouching {
                 position.scrollTo(edge: .bottom)
             }
         }
         .onScrollPhaseChange { _, phase in
+            scrollPhase = phase
             switch phase {
-            case .interacting: isFollowing = false
-            case .idle: if isAtBottom { isFollowing = true }
-            default: break
+            case .interacting, .tracking:
+                isFollowing = false
+                // Yield immediately to the user if a bottom jump was running.
+                if isJumping {
+                    activeJumpGeneration = nil
+                    jumpGeneration += 1
+                }
+            case .idle:
+                if isAtBottom { isFollowing = true }
+                if latestMetrics.isOverscrolled, !isJumping {
+                    withAnimation(.smooth(duration: 0.25)) {
+                        position.scrollTo(edge: latestMetrics.overflows ? .bottom : .top)
+                    }
+                }
+            default:
+                break
             }
         }
         .onChange(of: jumpRequest) { _, _ in
-            guard overflows else { return }
-            isJumping = true
-            withAnimation(.smooth(duration: 0.45)) {
-                position.scrollTo(edge: .bottom)
+            guard latestMetrics.overflows || latestMetrics.isOverscrolled else { return }
+            jumpGeneration += 1
+            let generation = jumpGeneration
+            activeJumpGeneration = generation
+            isFollowing = true
+            let targetEdge: Edge = latestMetrics.overflows ? .bottom : .top
+            withAnimation(.easeInOut(duration: 0.35)) {
+                position.scrollTo(edge: targetEdge)
             } completion: {
-                isJumping = false
-                // Rows measured during the glide may have moved the end a
-                // little; settle on it exactly, without a second animation.
-                position.scrollTo(edge: .bottom)
+                if activeJumpGeneration == generation {
+                    activeJumpGeneration = nil
+                }
+                guard jumpGeneration == generation, !isUserTouching else { return }
+                // Lazy rows measured during the glide may have shifted the end
+                // slightly; ease smoothly to the exact edge instead of snapping.
+                if !isAtBottom || latestMetrics.isOverscrolled {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        position.scrollTo(edge: latestMetrics.overflows ? .bottom : .top)
+                    }
+                }
             }
         }
     }

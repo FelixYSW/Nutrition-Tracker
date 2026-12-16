@@ -227,8 +227,14 @@ struct OpenAIAssistantService: AssistantServing {
                 let (data, response) = try await session.data(for: request)
                 await AppActivity.shared.endBackgroundWork(token)
                 return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+            } catch is CancellationError {
+                await AppActivity.shared.endBackgroundWork(token)
+                throw CancellationError()
             } catch {
                 await AppActivity.shared.endBackgroundWork(token)
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
                 let interruptedByBackground = await AppActivity.shared.wasBackgrounded(since: started)
                 if interruptedByBackground, attempt < maxAttempts, !Task.isCancelled {
                     await AppActivity.shared.waitUntilActive()

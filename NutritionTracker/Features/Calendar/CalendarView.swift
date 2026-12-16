@@ -26,15 +26,6 @@ struct CalendarView: View {
         get { router.calendarSection }
         nonmutating set { router.calendarSection = newValue }
     }
-    private var selectedDateBinding: Binding<Date> {
-        Binding(get: { router.calendarSelectedDate }, set: { router.calendarSelectedDate = $0 })
-    }
-    private var monthBinding: Binding<Date> {
-        Binding(get: { router.calendarMonth }, set: { router.calendarMonth = $0 })
-    }
-    private var sectionBinding: Binding<Section> {
-        Binding(get: { router.calendarSection }, set: { router.calendarSection = $0 })
-    }
 
     /// Height of the visible page, for the minimum height of the day's content.
     @State private var viewportHeight: CGFloat = 0
@@ -106,12 +97,13 @@ struct CalendarView: View {
         }
     }
 
-    /// Four segments: at the accessibility text sizes they no longer fit
+    /// Three segments: at the accessibility text sizes they no longer fit
     /// side by side, so the choice becomes a menu with full-size labels.
     @ViewBuilder
     private var sectionPicker: some View {
+        @Bindable var router = router
         if dynamicTypeSize.isAccessibilitySize {
-            Picker("View", selection: sectionBinding) {
+            Picker("View", selection: $router.calendarSection) {
                 ForEach(Section.allCases) { section in
                     Label(section.displayName, systemImage: section.symbolName).tag(section)
                 }
@@ -120,7 +112,7 @@ struct CalendarView: View {
             .frame(maxWidth: .infinity, minHeight: AppTheme.minimumTapTarget, alignment: .leading)
             .appCard()
         } else {
-            Picker("View", selection: sectionBinding) {
+            Picker("View", selection: $router.calendarSection) {
                 ForEach(Section.allCases) { Text($0.displayName).tag($0) }
             }
             .pickerStyle(.segmented)
@@ -143,9 +135,10 @@ struct CalendarView: View {
     }
 
     private var daySection: some View {
-        VStack(alignment: .leading, spacing: AppTheme.pageSpacing) {
-            CalendarMonthGrid(selectedDate: selectedDateBinding,
-                              month: monthBinding,
+        @Bindable var router = router
+        return VStack(alignment: .leading, spacing: AppTheme.pageSpacing) {
+            CalendarMonthGrid(selectedDate: $router.calendarSelectedDate,
+                              month: $router.calendarMonth,
                               entries: allEntries,
                               calorieRange: { targets.effective(on: $0)?.ranges.calories ?? .zero },
                               highlightedPeriod: period?.interval,
@@ -191,7 +184,7 @@ struct CalendarView: View {
                            badge: period.containsToday
                                ? (period.scale == .monthly ? "This month" : "This week") : nil,
                            nutrition: summary.dailyAverage,
-                           ranges: targets.effective(on: min(period.interval.end, .now))?.ranges,
+                           ranges: targets.effective(on: min(period.interval.end.addingTimeInterval(-1), .now))?.ranges,
                            footnote: summary.description)
 
             AppSectionHeading(title: "Food log",
@@ -335,7 +328,10 @@ struct CalendarSelection: Equatable {
         }
     }
 
-    var containsToday: Bool { interval.contains(.now) }
+    var containsToday: Bool {
+        let now = Date.now
+        return now >= interval.start && now < interval.end
+    }
 
     /// The period's figures for the summary card.
     struct Summary: Equatable {
@@ -356,7 +352,10 @@ struct CalendarSelection: Equatable {
             let totals = Dictionary(grouping: entries) { calendar.startOfDay(for: $0.consumedAt) }
                 .mapValues { LocalDay.total($0) }
             daysLogged = totals.count
-            let end = min(interval.end, calendar.startOfDay(for: now).addingTimeInterval(86_400))
+            let startOfToday = calendar.startOfDay(for: now)
+            let startOfTomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday)
+                ?? startOfToday.addingTimeInterval(86_400)
+            let end = min(interval.end, startOfTomorrow)
             daysElapsed = max(0, calendar.dateComponents([.day], from: interval.start, to: end).day ?? 0)
             let sum = totals.values.reduce(Nutrition.zero, +)
             dailyAverage = daysLogged > 0 ? sum * (1 / Double(daysLogged)) : .zero

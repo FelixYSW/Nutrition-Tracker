@@ -150,6 +150,7 @@ struct NumericEntryField: View {
                     .monospacedDigit()
                     .focused($isFocused)
                     .onChange(of: text) { _, newValue in
+                        guard isFocused else { return }
                         value = Self.parse(newValue)
                     }
                 if let unitLabel {
@@ -174,14 +175,50 @@ struct NumericEntryField: View {
     }
 
     private func syncText() {
-        text = value == 0 ? "" : AppFormatters.amount(value)
+        guard value != 0 else {
+            text = ""
+            return
+        }
+        if allowsDecimal {
+            text = AppFormatters.editableDecimal(value)
+        } else {
+            text = AppFormatters.amount(value)
+        }
     }
 
     static func parse(_ string: String) -> Double {
-        let cleaned = string
-            .replacingOccurrences(of: ",", with: ".")
-            .filter { $0.isNumber || $0 == "." }
-        guard let parsed = Double(cleaned), parsed.isFinite, parsed >= 0 else { return 0 }
+        let filtered = string.filter { $0.isNumber || $0 == "." || $0 == "," }
+        guard !filtered.isEmpty else { return 0 }
+
+        let normalized: String
+        let hasDot = filtered.contains(".")
+        let hasComma = filtered.contains(",")
+        if hasDot && hasComma {
+            // Whichever separator appears last is the decimal separator; the
+            // earlier one is a thousands grouping separator (e.g. "1,200.5" or "1.200,5").
+            let lastDot = filtered.lastIndex(of: ".")!
+            let lastComma = filtered.lastIndex(of: ",")!
+            if lastComma > lastDot {
+                normalized = filtered
+                    .replacingOccurrences(of: ".", with: "")
+                    .replacingOccurrences(of: ",", with: ".")
+            } else {
+                normalized = filtered.replacingOccurrences(of: ",", with: "")
+            }
+        } else if hasComma {
+            let parts = filtered.split(separator: ",", omittingEmptySubsequences: false)
+            // Treat commas as thousands grouping separators when there are
+            // multiple groups or a single "1,200" style 3-digit trailing group.
+            let isGrouping = parts.count > 2
+                || (parts.count == 2 && parts[1].count == 3 && !parts[0].isEmpty && parts[0].count <= 3)
+            normalized = isGrouping
+                ? filtered.replacingOccurrences(of: ",", with: "")
+                : filtered.replacingOccurrences(of: ",", with: ".")
+        } else {
+            normalized = filtered
+        }
+
+        guard let parsed = Double(normalized), parsed.isFinite, parsed >= 0 else { return 0 }
         return parsed
     }
 }
@@ -279,6 +316,191 @@ struct SliderEntryRow: View {
     }
 }
 
+/// Precise weight picker with +/- 0.1 kg buttons and dual native wheels
+/// (whole kg + tenths) so users never overslide a value.
+struct WeightPickerRow: View {
+    let title: String
+    @Binding var value: Double
+    var range: ClosedRange<Double> = 30...200
+    var unitLabel: String = "kg"
+    /// True in focused weigh-in sheets; false in multi-field forms where
+    /// tapping the readout expands or collapses the wheels.
+    var startsExpanded: Bool = true
+
+    @State private var isExpanded: Bool
+
+    init(title: String, value: Binding<Double>,
+         range: ClosedRange<Double> = 30...200,
+         unitLabel: String = "kg",
+         startsExpanded: Bool = true) {
+        self.title = title
+        self._value = value
+        self.range = range
+        self.unitLabel = unitLabel
+        self.startsExpanded = startsExpanded
+        self._isExpanded = State(initialValue: startsExpanded)
+    }
+
+    nonisolated static func clampedTenths(_ value: Double, in range: ClosedRange<Double>) -> Int {
+        let lower = Int((range.lowerBound * 10).rounded())
+        let upper = Int((range.upperBound * 10).rounded())
+        guard value.isFinite else { return lower }
+        return min(max(Int((value * 10).rounded()), lower), upper)
+    }
+
+    nonisolated static func stepped(_ value: Double, byTenths delta: Int,
+                                    in range: ClosedRange<Double>) -> Double {
+        let lower = Int((range.lowerBound * 10).rounded())
+        let upper = Int((range.upperBound * 10).rounded())
+        let next = min(max(clampedTenths(value, in: range) + delta, lower), upper)
+        return Double(next) / 10.0
+    }
+
+    private var tenths: Int { Self.clampedTenths(value, in: range) }
+    private var wholeKg: Int { tenths / 10 }
+    private var tenthKg: Int { tenths % 10 }
+    private var minWhole: Int { Int(range.lowerBound.rounded(.down)) }
+    private var maxWhole: Int { Int(range.upperBound.rounded(.up)) }
+    private var minTenths: Int { Int((range.lowerBound * 10).rounded()) }
+    private var maxTenths: Int { Int((range.upperBound * 10).rounded()) }
+
+    private var valueText: String {
+        let formatted = (Double(tenths) / 10.0)
+            .formatted(.number.precision(.fractionLength(1)))
+        return unitLabel.isEmpty ? formatted : "\(formatted) \(unitLabel)"
+    }
+
+    private var wholeBinding: Binding<Int> {
+        Binding(
+            get: { wholeKg },
+            set: { newWhole in
+                let clamped = Self.clampedTenths(Double(newWhole * 10 + tenthKg) / 10.0, in: range)
+                value = Double(clamped) / 10.0
+            })
+    }
+
+    private var tenthBinding: Binding<Int> {
+        Binding(
+            get: { tenthKg },
+            set: { newTenth in
+                let clamped = Self.clampedTenths(Double(wholeKg * 10 + newTenth) / 10.0, in: range)
+                value = Double(clamped) / 10.0
+            })
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(.body, design: .rounded).weight(.semibold))
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    stepButton(symbol: "minus",
+                               label: "Decrease \(title) by 0.1 \(unitLabel)",
+                               enabled: tenths > minTenths) {
+                        value = Self.stepped(value, byTenths: -1, in: range)
+                        Haptics.selection()
+                    }
+
+                    Button {
+                        withAnimation(.snappy) { isExpanded.toggle() }
+                        Haptics.selection()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(valueText)
+                                .font(.system(.headline, design: .rounded).weight(.heavy))
+                                .foregroundStyle(AppTheme.accent)
+                                .monospacedDigit()
+                                .contentTransition(.numericText())
+                            if !startsExpanded {
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 36)
+                        .background(AppTheme.cardBackground,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(title)
+                    .accessibilityValue(valueText)
+                    .accessibilityHint(isExpanded ? "Hides precision wheel" : "Opens precision wheel")
+
+                    stepButton(symbol: "plus",
+                               label: "Increase \(title) by 0.1 \(unitLabel)",
+                               enabled: tenths < maxTenths) {
+                        value = Self.stepped(value, byTenths: 1, in: range)
+                        Haptics.selection()
+                    }
+                }
+                .padding(3)
+                .background(AppTheme.subtleFill, in: Capsule())
+            }
+
+            if isExpanded {
+                HStack(spacing: 0) {
+                    Picker("\(title) whole", selection: wholeBinding) {
+                        ForEach(minWhole...maxWhole, id: \.self) { kg in
+                            Text("\(kg)")
+                                .font(.system(.title3, design: .rounded).weight(.semibold))
+                                .monospacedDigit()
+                                .tag(kg)
+                        }
+                    }
+                    .pickerStyle(.wheel)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+                    .contentShape(Rectangle())
+
+                    Text(".")
+                        .font(.system(.title2, design: .rounded).weight(.heavy))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+
+                    Picker("\(title) tenths", selection: tenthBinding) {
+                        ForEach(0...9, id: \.self) { tenth in
+                            Text("\(tenth)")
+                                .font(.system(.title3, design: .rounded).weight(.semibold))
+                                .monospacedDigit()
+                                .tag(tenth)
+                        }
+                    }
+                    .pickerStyle(.wheel)
+                    .frame(width: 72)
+                    .clipped()
+                    .contentShape(Rectangle())
+
+                    if !unitLabel.isEmpty {
+                        Text(unitLabel)
+                            .font(.system(.body, design: .rounded).weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 4)
+                            .padding(.trailing, 8)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .frame(height: 128)
+            }
+        }
+    }
+
+    private func stepButton(symbol: String, label: String,
+                            enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.subheadline.weight(.bold))
+                .frame(width: 34, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .foregroundStyle(enabled ? AppTheme.accent : Color.secondary)
+        .accessibilityLabel(label)
+    }
+}
+
 // MARK: - Keyboard
 
 extension View {
@@ -352,8 +574,13 @@ struct TapToDismissKeyboard: UIViewRepresentable {
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            guard let window, window !== installedWindow else { return }
-            if let recogniser { installedWindow?.removeGestureRecognizer(recogniser) }
+            guard window !== installedWindow else { return }
+            if let recogniser {
+                installedWindow?.removeGestureRecognizer(recogniser)
+                self.recogniser = nil
+            }
+            installedWindow = window
+            guard let window else { return }
 
             let tap = UITapGestureRecognizer(target: self, action: #selector(closeKeyboard))
             tap.cancelsTouchesInView = false
@@ -363,7 +590,6 @@ struct TapToDismissKeyboard: UIViewRepresentable {
             tap.delegate = self
             window.addGestureRecognizer(tap)
             recogniser = tap
-            installedWindow = window
         }
 
         @objc private func closeKeyboard() {

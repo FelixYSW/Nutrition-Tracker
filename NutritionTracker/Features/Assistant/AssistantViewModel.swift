@@ -6,8 +6,8 @@ import UIKit
 #endif
 
 /// A message as shown in the chat transcript.
-struct AssistantChatMessage: Identifiable, Equatable, Codable {
-    enum Kind: Equatable, Codable {
+struct AssistantChatMessage: Identifiable, Equatable, Codable, Sendable {
+    enum Kind: Equatable, Codable, Sendable {
         /// Text may be empty when only a photo was sent.
         case user(text: String, images: [Data])
         case assistant(String)
@@ -138,10 +138,11 @@ final class AssistantViewModel {
     }
 
     /// Fills in a loading placeholder, or removes it if the photo couldn't be read.
-    func finishAttachment(id: UUID, data: Data?) {
+    func finishAttachment(id: UUID, data: Data?, capturedAt: Date? = nil) {
         guard let index = attachments.firstIndex(where: { $0.id == id }) else { return }
         if let data {
             attachments[index].data = data
+            attachments[index].capturedAt = capturedAt
         } else {
             attachments.remove(at: index)
         }
@@ -247,7 +248,11 @@ final class AssistantViewModel {
 
     func send() async {
         let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let images = attachments.filter { $0.fileName == nil }.compactMap(\.data)
+        let photoAttachments: [(data: Data, capturedAt: Date?)] = attachments.compactMap { attachment in
+            guard attachment.fileName == nil, let data = attachment.data else { return nil }
+            return (data, attachment.capturedAt)
+        }
+        let images = photoAttachments.map(\.data)
         let files = attachments.compactMap { attachment -> (name: String, data: Data)? in
             guard let name = attachment.fileName, let data = attachment.data else { return nil }
             return (name, data)
@@ -279,12 +284,16 @@ final class AssistantViewModel {
         var blocks: [AssistantTurn.Block] = chat.contextNotes.map { .text("[Note: \($0)]") }
         chat.contextNotes = []
         if !images.isEmpty, photoAnalyser != nil { chat.isSending = true }
-        for (index, image) in images.enumerated() {
-            blocks.append(.image(image))
+        for (index, photo) in photoAttachments.enumerated() {
+            blocks.append(.image(photo.data))
+            if let capturedAt = photo.capturedAt {
+                blocks.append(.text(Self.photoTimestampNote(
+                    index: index, total: photoAttachments.count, capturedAt: capturedAt)))
+            }
             // With the food models installed, the app's own recognition and
             // portion estimate go along with each photo, so logging uses those
             // grams and the app's nutrition data rather than an LLM's guess.
-            if let photoAnalyser, let analysis = await photoAnalyser(image) {
+            if let photoAnalyser, let analysis = await photoAnalyser(photo.data) {
                 let label = images.count > 1 ? "Photo \(index + 1) of \(images.count). " : ""
                 blocks.append(.text(label + analysis))
             }
@@ -981,21 +990,27 @@ final class AssistantViewModel {
     // MARK: Chat history
 
     /// Saves a chat - the one on screen unless another is given - once it has
-    /// at least one message from the user.
+    /// at least one message or file from the user.
     func persist(_ chat: ChatSession? = nil) {
         let chat = chat ?? session
         guard let historyStore,
-              chat.messages.contains(where: { if case .user = $0.kind { return true }; return false })
+              chat.messages.contains(where: {
+                  switch $0.kind {
+                  case .user, .userFiles: true
+                  default: false
+                  }
+              })
         else { return }
-        historyStore.save(SavedConversation(id: chat.id,
-                                            title: SavedConversation.title(for: chat.messages),
-                                            createdAt: chat.createdAt,
-                                            // Time of the last message, not of saving:
-                                            // saves also happen on opening history,
-                                            // switching chats and leaving the app.
-                                            updatedAt: chat.messages.last?.timestamp ?? chat.createdAt,
-                                            messages: chat.messages,
-                                            turns: chat.turns))
+        historyStore.saveAsync(SavedConversation(
+            id: chat.id,
+            title: SavedConversation.title(for: chat.messages),
+            createdAt: chat.createdAt,
+            // Time of the last message, not of saving:
+            // saves also happen on opening history,
+            // switching chats and leaving the app.
+            updatedAt: chat.messages.last?.timestamp ?? chat.createdAt,
+            messages: chat.messages,
+            turns: chat.turns))
     }
 
     /// Saves the current chat and starts an empty one.
@@ -1067,6 +1082,10 @@ final class AssistantViewModel {
 
     // MARK: Reply reveal
 
+    /// Updated by the view from `@Environment(\.accessibilityReduceMotion)` so
+    /// replies appear immediately without word-by-word animation when requested.
+    var reduceMotion = false
+
     /// Time between reveal steps, and the most steps a reply takes, so even a
     /// long reply is fully shown in about two and a half seconds.
     private static let revealTick: UInt64 = 30_000_000
@@ -1082,6 +1101,7 @@ final class AssistantViewModel {
     /// Shows the reply a few words at a time, like a streamed chat reply.
     private func reveal(_ id: UUID, text: String) {
         finishReveal()
+        guard !reduceMotion else { return }
         let stops = Self.revealStops(in: text)
         guard stops.count > 1 else { return }
         let step = max(1, Int((Double(stops.count) / Self.maxRevealSteps).rounded(.up)))
@@ -1119,6 +1139,20 @@ final class AssistantViewModel {
         return stops
     }
 
+    /// App-generated metadata line sent right after an attached photo so the
+    /// model knows the exact local date and time that individual image was taken.
+    static func photoTimestampNote(index: Int, total: Int, capturedAt: Date,
+                                   now: Date = .now,
+                                   calendar: Calendar = .autoupdatingCurrent) -> String {
+        let iso = ISO8601DateFormatter()
+        iso.timeZone = calendar.timeZone
+        iso.formatOptions = [.withInternetDateTime]
+        let isoString = iso.string(from: capturedAt)
+        let readable = ChatHistoryView.lastMessageLabel(capturedAt, now: now, calendar: calendar)
+        let prefix = total > 1 ? "Photo \(index + 1) of \(total) taken" : "Photo taken"
+        return "[\(prefix): \(isoString) (\(readable))]"
+    }
+
     private static func activityLabel(for tool: AssistantTool) -> String {
         switch tool {
         case .queryEntries: "Read your food log"
@@ -1145,20 +1179,30 @@ final class AssistantViewModel {
         }
     }
 
-    /// Escapes a message for embedding in a hand-built JSON string.
+    /// Escapes a string for embedding inside a JSON string literal, handling
+    /// quotes, backslashes, newlines, tabs and all control characters.
     static func escape(_ string: String) -> String {
-        string
+        if let data = try? JSONEncoder().encode(string),
+           let encoded = String(data: data, encoding: .utf8),
+           encoded.count >= 2, encoded.first == "\"", encoded.last == "\"" {
+            return String(encoded.dropFirst().dropLast())
+        }
+        return string
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
     }
 }
 
 /// One photo or file in the composer. `data` is nil while it is still being
 /// loaded and downsized, which the composer shows as a spinner. `fileName` is
-/// set for a file and nil for a photo.
+/// set for a file and nil for a photo. `capturedAt` holds the photo's EXIF
+/// capture time when available so the assistant logs it at the time eaten.
 struct ComposerAttachment: Identifiable, Equatable {
     let id = UUID()
     var fileName: String?
     var data: Data?
+    var capturedAt: Date? = nil
 }

@@ -49,10 +49,39 @@ struct MarkdownText: View {
                 Text(Self.inline(text))
                     .fixedSize(horizontal: false, vertical: true)
             }
+        case .table(let headers, let rows):
+            tableView(headers: headers, rows: rows)
         case .paragraph(let text):
             Text(Self.inline(text))
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private func tableView(headers: [String], rows: [[String]]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                GridRow {
+                    ForEach(Array(headers.enumerated()), id: \.offset) { _, cell in
+                        Text(Self.inline(cell))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Divider()
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    GridRow {
+                        ForEach(0..<headers.count, id: \.self) { col in
+                            Text(Self.inline(col < row.count ? row[col] : ""))
+                                .font(.footnote)
+                                .monospacedDigit()
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            .padding(10)
+        }
+        .background(AppTheme.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     /// Room between blocks: a clear break around headings and between a
@@ -74,6 +103,7 @@ struct MarkdownText: View {
         case heading(String)
         case bullet(String, level: Int)
         case numbered(marker: String, text: String)
+        case table(headers: [String], rows: [[String]])
         case paragraph(String)
     }
 
@@ -90,7 +120,7 @@ struct MarkdownText: View {
                 return block
             case .bullet(let text, let level):
                 return underNumbered ? .bullet(text, level: max(level, 1)) : block
-            case .heading:
+            case .heading, .table:
                 underNumbered = false
                 return block
             case .paragraph:
@@ -101,27 +131,88 @@ struct MarkdownText: View {
     }
 
     private static func parsedBlocks(from source: String) -> [Block] {
-        source.components(separatedBy: .newlines).compactMap { rawLine in
+        let lines = source.components(separatedBy: .newlines)
+        var blocks: [Block] = []
+        var index = 0
+
+        while index < lines.count {
+            let rawLine = lines[index]
             let indent = rawLine.prefix { $0 == " " || $0 == "\t" }.count
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty, line != "---", line != "***" else { return nil }
+
+            if line.isEmpty || line == "---" || line == "***" {
+                index += 1
+                continue
+            }
+
+            // Markdown pipe table: header row followed by a "---" divider row.
+            if index + 1 < lines.count,
+               let headers = tableCells(from: line),
+               isTableSeparator(lines[index + 1].trimmingCharacters(in: .whitespaces),
+                                columnCount: headers.count) {
+                var rows: [[String]] = []
+                index += 2
+                while index < lines.count {
+                    let rowLine = lines[index].trimmingCharacters(in: .whitespaces)
+                    guard !rowLine.isEmpty, let cells = tableCells(from: rowLine) else { break }
+                    rows.append(cells)
+                    index += 1
+                }
+                blocks.append(.table(headers: headers, rows: rows))
+                continue
+            }
 
             if line.hasPrefix("#") {
                 let text = line.drop { $0 == "#" }.trimmingCharacters(in: .whitespaces)
-                return text.isEmpty ? nil : .heading(text)
+                if !text.isEmpty { blocks.append(.heading(text)) }
+                index += 1
+                continue
             }
-            for marker in ["- ", "* ", "\u{2022} ", "+ "] where line.hasPrefix(marker) {
-                return .bullet(String(line.dropFirst(marker.count)), level: indent >= 2 ? 1 : 0)
+            if let bullet = parseBullet(line, indent: indent) {
+                blocks.append(bullet)
+                index += 1
+                continue
             }
             // "1. item" or "1) item"
             let digits = line.prefix { $0.isNumber }
             if !digits.isEmpty, digits.count <= 3 {
                 let rest = line.dropFirst(digits.count)
                 if rest.hasPrefix(". ") || rest.hasPrefix(") ") {
-                    return .numbered(marker: "\(digits).", text: String(rest.dropFirst(2)))
+                    blocks.append(.numbered(marker: "\(digits).", text: String(rest.dropFirst(2))))
+                    index += 1
+                    continue
                 }
             }
-            return .paragraph(line)
+            blocks.append(.paragraph(line))
+            index += 1
+        }
+        return blocks
+    }
+
+    private static func parseBullet(_ line: String, indent: Int) -> Block? {
+        for marker in ["- ", "* ", "\u{2022} ", "+ "] where line.hasPrefix(marker) {
+            return .bullet(String(line.dropFirst(marker.count)), level: indent >= 2 ? 1 : 0)
+        }
+        return nil
+    }
+
+    private static func tableCells(from line: String) -> [String]? {
+        guard line.contains("|") else { return nil }
+        var trimmed = line
+        if trimmed.hasPrefix("|") { trimmed.removeFirst() }
+        if trimmed.hasSuffix("|") { trimmed.removeLast() }
+        let cells = trimmed.split(separator: "|", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        return cells.count >= 2 ? cells : nil
+    }
+
+    private static func isTableSeparator(_ line: String, columnCount: Int) -> Bool {
+        guard let cells = tableCells(from: line), cells.count == columnCount else { return false }
+        return cells.allSatisfy { cell in
+            let stripped = cell.replacingOccurrences(of: ":", with: "")
+                .replacingOccurrences(of: "-", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            return stripped.isEmpty && cell.contains("-")
         }
     }
 

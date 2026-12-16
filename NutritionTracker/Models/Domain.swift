@@ -75,10 +75,21 @@ enum ServingUnit: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 
     /// Decimal places worth showing for a quantity in this unit.
+    /// Whole counts still render without decimals (`minimumFractionDigits = 0`),
+    /// while fractional pieces like 0.5 or 1.5 remain editable and visible.
     var fractionDigits: Int {
         switch self {
-        case .gram, .millilitre, .piece: 0
-        case .serving, .scoop, .tablespoon, .teaspoon: 1
+        case .gram, .millilitre: 0
+        case .piece, .serving, .scoop, .tablespoon, .teaspoon: 1
+        }
+    }
+
+    /// Whether this unit measures discrete countable items (pieces, scoops,
+    /// spoons) rather than bulk weight/volume or a whole-dish serving.
+    var isCountable: Bool {
+        switch self {
+        case .piece, .scoop, .tablespoon, .teaspoon: true
+        case .gram, .millilitre, .serving: false
         }
     }
 }

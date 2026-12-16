@@ -30,8 +30,8 @@ A native iPhone app for tracking calories and macros. It sets daily targets as r
 - **Add Meal** is a list of draft foods. Each can be a simple food or a composite food made of ingredients, with minus/plus quantity controls. You can backdate a meal.
 - **Add food** searches the foods you've logged before (tap for "how much?", + for the same as last time), with Photo and Describe buttons that hand over to the assistant, and New food for typing in a label. Everything added is saved together as one meal.
 - **Calendar** shows any day's food log. A **Trends** view charts daily, weekly and monthly calories and macros against your target band.
-- **Assistant** (optional, from the Dashboard nav bar) suggests what to eat with the room you have left. It can also log, edit and delete food, or summarise your trends. **Every change it proposes waits for you to confirm it.**
-- **Settings** (gear icon on the Dashboard) covers profile, ranges, backup and restore, and data deletion. Neither the AI assistant nor the photo models have settings.
+- **Assistant** (Tab 4) suggests what to eat with the room you have left, logs food from photos or descriptions (reading each attached photo's capture date and time automatically), supports copying text on both sides of the chat, renders Markdown tables, and summarises your trends. **Every change it proposes waits for you to confirm it.**
+- **Settings** (person icon on Today) covers profile, daily ranges, fist size calibration, weight reminder interval, appearance, health notes, backup and restore, and data deletion.
 
 The app has five tabs: Today, Add, Foods (everything logged before), Assistant and Calendar (days, trends and the weight graph). Settings opens from Today.
 
@@ -186,7 +186,7 @@ GPT-6 Luna costs $0.10 per million input tokens ($0.01 cached) and $0.50 per mil
 ### Risks to be aware of
 
 - **The key isn't secret once it's in the app.** Anyone with the IPA can read it by unzipping the file. On a public repo, **any signed-in GitHub user can download Actions artifacts**. This is a paid key, so someone who takes it could run up charges: **set a budget limit**, keep the repo private if you can, and revoke the key if it leaks.
-- **What is sent to OpenAI:** your profile basics, today's targets and food log, a 14-day trend summary, the chat, and any photo you attach. Never your date of birth, body-fat percentage or target weight.
+- **What is sent to OpenAI:** your profile basics (including target weight), daily ranges, today's and recent food log, recent weigh-ins, health notes, fist size, a 14-day trend summary, the chat, and any photo (with its EXIF capture date/time) or file you attach. Never your date of birth or body-fat percentage.
 - **Rate limits:** when OpenAI rate-limits the key, the assistant says so and asks you to try again shortly.
 
 The only real fix for the key exposure is a small proxy server that holds the key, so the app never contains it.

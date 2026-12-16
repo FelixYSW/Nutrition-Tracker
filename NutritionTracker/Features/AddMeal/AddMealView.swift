@@ -73,8 +73,8 @@ struct AddMealView: View {
                 if !meal.isEmpty { saveBar }
             }
             .sheet(item: $choosingAmount) { record in
-                HowMuchSheet(record: record) { servings in
-                    add(record, servings: servings)
+                HowMuchSheet(record: record) { quantity in
+                    add(record, quantity: quantity)
                 }
             }
             .sheet(item: $editing) { target in
@@ -244,7 +244,7 @@ struct AddMealView: View {
             .accessibilityHint("Choose how much, then add it to this meal")
 
             Button {
-                add(record, servings: 1)
+                add(record, quantity: record.latest.quantity)
             } label: {
                 Image(systemName: "plus")
                     .font(.body.weight(.bold))
@@ -364,9 +364,9 @@ struct AddMealView: View {
 
     // MARK: Actions
 
-    /// A copy of the food as it was last logged, scaled by `servings`.
-    private func add(_ record: FoodRecord, servings: Double) {
-        var draft = FoodEntryDraft(entry: record.latest).repeated(at: mealTime, servings: servings)
+    /// A copy of the food as it was last logged, with an exact amount in its unit.
+    private func add(_ record: FoodRecord, quantity: Double) {
+        var draft = FoodEntryDraft(entry: record.latest).repeated(at: mealTime, quantity: quantity)
         draft.source = record.latest.source
         withAnimation(.snappy) { meal.append(draft) }
         query = ""
@@ -407,17 +407,23 @@ struct AddMealView: View {
         guard canSave else { return }
         let keepCorrections = context.loadAppSettings().storeCorrectionsForTraining
         let encoder = JSONEncoder()
+        var insertedEntries: [FoodEntry] = []
+        var insertedCorrections: [CorrectionRecord] = []
         for var draft in meal {
             draft.consumedAt = mealTime
-            context.insert(draft.makeEntry())
+            let entry = draft.makeEntry()
+            context.insert(entry)
+            insertedEntries.append(entry)
             // Pair what the models predicted with what the user confirmed, if
             // they opted in. Stays on-device (spec section 24).
             if keepCorrections,
                let predictionJSON = draft.predictionJSON,
                let correctionJSON = try? encoder.encode(draft) {
-                context.insert(CorrectionRecord(predictionJSON: predictionJSON,
-                                                correctionJSON: correctionJSON,
-                                                photoPath: draft.photoPath))
+                let record = CorrectionRecord(predictionJSON: predictionJSON,
+                                              correctionJSON: correctionJSON,
+                                              photoPath: draft.photoPath)
+                context.insert(record)
+                insertedCorrections.append(record)
             }
         }
         let loggedFor = mealTime
@@ -431,6 +437,8 @@ struct AddMealView: View {
             router.todayPickedDay = LocalDay.isToday(loggedFor) ? nil : LocalDay.start(of: loggedFor)
             router.selectedTab = .dashboard
         } catch {
+            for entry in insertedEntries { context.delete(entry) }
+            for record in insertedCorrections { context.delete(record) }
             Haptics.error()
             saveError = error.localizedDescription
         }
@@ -446,23 +454,24 @@ struct MealItemTarget: Identifiable {
 
 // MARK: - How much?
 
-/// After picking a food: how much of it, against what was eaten last time.
+/// After picking a food: how much of it, in its own unit (e.g. any number of
+/// pieces, scoops or grams).
 struct HowMuchSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let record: FoodRecord
     let onAdd: (Double) -> Void
 
-    @State private var servings: Double = 1
-    private struct Preset: Identifiable {
-        let label: String
-        let value: Double
-        var id: Double { value }
+    @State private var quantity: Double
+
+    init(record: FoodRecord, onAdd: @escaping (Double) -> Void) {
+        self.record = record
+        self.onAdd = onAdd
+        _quantity = State(initialValue: record.latest.quantity)
     }
-    private static let presets = [Preset(label: "\u{00BD}\u{00D7}", value: 0.5),
-                                  Preset(label: "1\u{00D7}", value: 1),
-                                  Preset(label: "1\u{00BD}\u{00D7}", value: 1.5),
-                                  Preset(label: "2\u{00D7}", value: 2)]
+
+    private var entry: FoodEntry { record.latest }
+    private var previewNutrition: Nutrition { entry.total(forQuantity: quantity) }
 
     var body: some View {
         NavigationStack {
@@ -471,48 +480,35 @@ struct HowMuchSheet: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(record.name)
                             .font(.system(.title3, design: .rounded).weight(.bold))
-                        Text("Last time: \(AddMealView.amountText(record.latest)) \u{00B7} "
+                        Text("Last time: \(AddMealView.amountText(entry)) \u{00B7} "
                              + "\(AppFormatters.amount(record.latestTotal.calories)) kcal")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
 
-                    HStack(spacing: 8) {
-                        ForEach(Self.presets) { preset in
-                            Button {
-                                servings = preset.value
-                                Haptics.selection()
-                            } label: {
-                                Text(preset.label)
-                                    .font(.system(.body, design: .rounded).weight(.bold))
-                                    .foregroundStyle(servings == preset.value ? AppTheme.onAccent : AppTheme.ink)
-                                    .frame(maxWidth: .infinity, minHeight: AppTheme.minimumTapTarget)
-                                    .background(servings == preset.value ? AppTheme.accentFill : AppTheme.subtleFill,
-                                                in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("\(preset.value.formatted()) times last time")
-                            .accessibilityAddTraits(servings == preset.value ? .isSelected : [])
-                        }
-                    }
+                    PortionAmountPicker(quantity: $quantity,
+                                        baseQuantity: entry.quantity,
+                                        servingSize: entry.servingSize,
+                                        unit: entry.unit,
+                                        caloriesPerServing: entry.nutritionForOneServing.calories)
 
-                    Stepper(value: $servings, in: 0.25...10, step: 0.25) {
-                        Text("\(servings.formatted()) \u{00D7} last time")
-                            .font(.subheadline.weight(.semibold))
-                            .monospacedDigit()
-                    }
+                    NutritionSummaryView(nutrition: previewNutrition)
 
-                    NutritionSummaryView(nutrition: record.latestTotal * servings)
-
-                    Button("Add to meal") {
-                        onAdd(servings)
+                    Button {
+                        guard quantity > 0 else { return }
+                        onAdd(quantity)
                         dismiss()
+                    } label: {
+                        let amount = "\(AppFormatters.quantity(quantity, unit: entry.unit)) \(entry.unit.shortLabel)"
+                        Text("Add \(amount) to meal")
                     }
                     .buttonStyle(.appPrimary)
+                    .disabled(quantity <= 0)
                 }
                 .padding(AppTheme.cardPadding + 4)
             }
             .background(AppTheme.background.ignoresSafeArea())
+            .keyboardDismissControls()
             .navigationTitle("How much?")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

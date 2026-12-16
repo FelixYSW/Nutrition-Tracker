@@ -68,7 +68,7 @@ struct QuantityStepper: View {
     }
 
     private func syncText() {
-        text = quantity > 0 ? AppFormatters.quantity(quantity, unit: unit) : ""
+        text = quantity > 0 ? AppFormatters.editableQuantity(quantity, unit: unit) : ""
     }
 
     private func button(symbol: String, label: String,
@@ -171,5 +171,131 @@ struct UnitPicker: View {
         .fixedSize()
         .accessibilityLabel("Unit")
         .accessibilityValue(unit.displayName)
+    }
+}
+
+/// One quick-tap amount option when logging a previously saved food again.
+struct PortionPreset: Identifiable, Equatable, Sendable {
+    let label: String
+    let quantity: Double
+    let accessibilityLabel: String
+
+    var id: String { label }
+
+    /// Unit-native presets for countable foods (`1 pc`, `2 pc`, `3 pc`, `4 pc`),
+    /// or multiplier presets (`½×`, `1×`, `1½×`, `2×`) for bulk/serving foods.
+    static func presets(baseQuantity: Double, servingSize: Double,
+                        unit: ServingUnit) -> [PortionPreset] {
+        let base = max(baseQuantity.isFinite ? baseQuantity : 1, 0.01)
+        if unit.isCountable && servingSize == 1 {
+            let candidates: [Double]
+            if unit == .scoop {
+                candidates = base > 2 ? [0.5, 1, 2, base] : [0.5, 1, 1.5, 2]
+            } else if base > 4 {
+                candidates = [1, 2, 3, base]
+            } else if base < 1 {
+                candidates = [base, 1, 2, 3]
+            } else {
+                candidates = [1, 2, 3, 4]
+            }
+            var seenLabels: Set<String> = []
+            var result: [PortionPreset] = []
+            for value in candidates {
+                let amount = AppFormatters.quantity(value, unit: unit)
+                let label = "\(amount) \(unit.shortLabel)"
+                guard seenLabels.insert(label).inserted else { continue }
+                result.append(PortionPreset(
+                    label: label,
+                    quantity: value,
+                    accessibilityLabel: "\(amount) \(unit.displayName.lowercased())"))
+            }
+            return result
+        }
+
+        let factors: [(String, Double)] = [
+            ("\u{00BD}\u{00D7}", 0.5),
+            ("1\u{00D7}", 1),
+            ("1\u{00BD}\u{00D7}", 1.5),
+            ("2\u{00D7}", 2)
+        ]
+        return factors.map { label, factor in
+            let raw = base * factor
+            let rounded: Double
+            if unit.fractionDigits == 0, raw >= 1 {
+                rounded = raw.rounded()
+            } else {
+                rounded = max((raw * 100).rounded() / 100, 0.01)
+            }
+            let amount = AppFormatters.quantity(rounded, unit: unit)
+            return PortionPreset(
+                label: label,
+                quantity: rounded,
+                accessibilityLabel: "\(factor.formatted()) times last time, \(amount) \(unit.shortLabel)")
+        }
+    }
+}
+
+/// Quick preset pills plus exact `QuantityStepper` in the food's own unit.
+/// Shared by `FoodRecordSheet` (Foods tab) and `HowMuchSheet` (Add food tab).
+struct PortionAmountPicker: View {
+    @Binding var quantity: Double
+    let baseQuantity: Double
+    let servingSize: Double
+    let unit: ServingUnit
+    let caloriesPerServing: Double
+
+    private var presets: [PortionPreset] {
+        PortionPreset.presets(baseQuantity: baseQuantity, servingSize: servingSize, unit: unit)
+    }
+
+    private func isSelected(_ preset: PortionPreset) -> Bool {
+        abs(quantity - preset.quantity) < 0.001
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                ForEach(presets) { preset in
+                    let selected = isSelected(preset)
+                    Button {
+                        quantity = preset.quantity
+                        Haptics.selection()
+                    } label: {
+                        Text(preset.label)
+                            .font(.system(.subheadline, design: .rounded).weight(.bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .foregroundStyle(selected ? AppTheme.onAccent : AppTheme.ink)
+                            .frame(maxWidth: .infinity, minHeight: AppTheme.minimumTapTarget)
+                            .background(selected ? AppTheme.accentFill : AppTheme.subtleFill,
+                                        in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(preset.accessibilityLabel)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Amount")
+                        .font(.subheadline.weight(.semibold))
+                    if unit.isCountable && servingSize == 1 {
+                        Text("\(AppFormatters.amount(caloriesPerServing)) kcal / \(unit.shortLabel)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                Spacer(minLength: 4)
+                QuantityStepper(quantity: $quantity, unit: unit) {
+                    quantity = unit.step
+                }
+                Text(unit.shortLabel)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 22, alignment: .leading)
+            }
+        }
     }
 }

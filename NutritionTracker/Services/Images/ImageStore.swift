@@ -1,6 +1,7 @@
 import Foundation
 import CoreVideo
 import CoreGraphics
+import ImageIO
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -34,8 +35,14 @@ enum ImageStore {
     }
 
     static func url(forRelativePath path: String) -> URL? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let safeName = (trimmed as NSString).lastPathComponent
+        guard !safeName.isEmpty, safeName != ".", safeName != "..", safeName != "/" else {
+            return nil
+        }
         guard let directory = try? directoryURL() else { return nil }
-        return directory.appendingPathComponent(path)
+        return directory.appendingPathComponent(safeName)
     }
 
     /// Writes JPEG data and returns the relative path to persist.
@@ -44,7 +51,7 @@ enum ImageStore {
         let directory = try directoryURL()
         let filename = "\(id.uuidString).jpg"
         let url = directory.appendingPathComponent(filename)
-        try jpegData.write(to: url, options: .atomic)
+        try jpegData.write(to: url, options: [.atomic, .completeFileProtection])
         return filename
     }
 
@@ -78,6 +85,80 @@ enum ImageStore {
         for url in contents where !referencedPaths.contains(url.lastPathComponent) {
             try? FileManager.default.removeItem(at: url)
         }
+    }
+}
+
+/// Reads capture date/time metadata from raw image data (JPEG, HEIC, PNG, etc.)
+/// before resizing strips EXIF tags.
+enum ImageMetadata {
+
+    /// Earliest believable food-photo timestamp (2000-01-01 UTC), filtering out
+    /// zeroed EXIF clocks like "0000:00:00 00:00:00" or 1970 epoch defaults.
+    private static let minimumPlausibleDate = Date(timeIntervalSince1970: 946_684_800)
+
+    /// Returns when the photo was taken, from its EXIF or TIFF metadata, or nil
+    /// when the image has no usable timestamp (e.g. a screenshot).
+    static func captureDate(from data: Data,
+                            now: Date = .now,
+                            timeZone: TimeZone = .autoupdatingCurrent) -> Date? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
+        else { return nil }
+
+        var candidate: Date?
+        if let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any] {
+            if let raw = exif[kCGImagePropertyExifDateTimeOriginal as String] as? String {
+                let offset = exif[kCGImagePropertyExifOffsetTimeOriginal as String] as? String
+                candidate = parseExifDate(raw, offset: offset, timeZone: timeZone)
+            }
+            if candidate == nil,
+               let raw = exif[kCGImagePropertyExifDateTimeDigitized as String] as? String {
+                let offset = exif[kCGImagePropertyExifOffsetTimeDigitized as String] as? String
+                candidate = parseExifDate(raw, offset: offset, timeZone: timeZone)
+            }
+        }
+        if candidate == nil,
+           let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any],
+           let raw = tiff[kCGImagePropertyTIFFDateTime as String] as? String {
+            candidate = parseExifDate(raw, offset: nil, timeZone: timeZone)
+        }
+
+        guard let date = candidate,
+              date >= minimumPlausibleDate,
+              date.timeIntervalSince(now) <= 15 * 60 else { return nil }
+        return date
+    }
+
+    /// Parses EXIF timestamps (`"yyyy:MM:dd HH:mm:ss"`) with an optional EXIF
+    /// offset (`"+08:00"`, `"-05:00"`, `"+0800"`, `"Z"`). Falls back to
+    /// `timeZone` when no offset tag is present.
+    static func parseExifDate(_ raw: String,
+                              offset: String? = nil,
+                              timeZone: TimeZone = .autoupdatingCurrent) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("0000:") else { return nil }
+
+        let resolvedTimeZone = offset.flatMap(parseOffset) ?? timeZone
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = resolvedTimeZone
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return formatter.date(from: trimmed)
+    }
+
+    private static func parseOffset(_ raw: String) -> TimeZone? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "Z" || trimmed == "z" { return TimeZone(secondsFromGMT: 0) }
+        let cleaned = trimmed.replacingOccurrences(of: ":", with: "")
+        guard cleaned.count == 5,
+              let signChar = cleaned.first,
+              signChar == "+" || signChar == "-",
+              let hours = Int(cleaned.dropFirst().prefix(2)),
+              let minutes = Int(cleaned.dropFirst(3).prefix(2)),
+              hours <= 14, minutes < 60 else { return nil }
+        let sign = signChar == "-" ? -1 : 1
+        return TimeZone(secondsFromGMT: sign * (hours * 3600 + minutes * 60))
     }
 }
 
@@ -118,6 +199,34 @@ enum ImagePreparer {
         image.normalisedOrientation()
             .resized(longestEdge: assistantEdge)
             .jpegData(compressionQuality: 0.8)
+    }
+
+    /// Single-pass ImageIO downsample-and-orient directly from raw file bytes,
+    /// avoiding a full-resolution uncompressed bitmap allocation for 12-48 MP
+    /// library photos.
+    static func assistantJPEG(from data: Data) -> Data? {
+        if let downsampled = downsampledImage(from: data, maxPixelSize: assistantEdge),
+           let jpeg = downsampled.jpegData(compressionQuality: 0.8) {
+            return jpeg
+        }
+        guard let image = UIImage(data: data) else { return nil }
+        return assistantJPEG(from: image)
+    }
+
+    /// Downsamples image bytes with ImageIO while applying EXIF orientation.
+    static func downsampledImage(from data: Data, maxPixelSize: CGFloat) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary)
+        else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(maxPixelSize.rounded())
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else { return nil }
+        return UIImage(cgImage: cgImage)
     }
 
     static func prepare(data: Data,

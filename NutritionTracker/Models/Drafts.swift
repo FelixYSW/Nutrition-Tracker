@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 
 /// Editable, non-persisted representation of a food about to be saved.
 ///
@@ -21,6 +22,9 @@ struct FoodEntryDraft: Identifiable, Codable, Equatable, Sendable {
     var canonicalID: String?
     /// Carried through from the photo pipeline so the review UI can show it.
     var confidence: Double?
+    /// Where a single-item assistant draft's figures came from (label/brand/estimate),
+    /// kept when a one-item proposal is flattened out of `ingredients`.
+    var provenance: NutritionProvenance? = nil
     /// The pipeline's raw `PhotoAnalysisResult`, JSON-encoded, kept so the
     /// user's confirmed version can be paired with it as a correction record
     /// (spec section 24). Never persisted on the entry itself.
@@ -85,7 +89,8 @@ struct FoodEntryDraft: Identifiable, Codable, Equatable, Sendable {
          quantity: Double = 1, servingSize: Double = 1, unit: ServingUnit = .serving,
          nutritionPerServing: Nutrition = .zero, ingredients: [IngredientDraft] = [],
          source: FoodSource = .manual, photoPath: String? = nil,
-         barcode: String? = nil, canonicalID: String? = nil, confidence: Double? = nil) {
+         barcode: String? = nil, canonicalID: String? = nil, confidence: Double? = nil,
+         provenance: NutritionProvenance? = nil) {
         self.id = id
         self.name = name
         self.consumedAt = consumedAt
@@ -99,6 +104,7 @@ struct FoodEntryDraft: Identifiable, Codable, Equatable, Sendable {
         self.barcode = barcode
         self.canonicalID = canonicalID
         self.confidence = confidence
+        self.provenance = provenance
     }
 
     /// Round-trips an existing entry into an editable draft.
@@ -121,10 +127,17 @@ struct FoodEntryDraft: Identifiable, Codable, Equatable, Sendable {
     /// so it saves as a separate entry with its own ingredient rows - at a new
     /// time, scaled by `servings`, and without the original's photo file.
     func repeated(at date: Date, servings: Double = 1) -> FoodEntryDraft {
+        repeated(at: date, quantity: quantity * max(servings, 0.01))
+    }
+
+    /// A fresh copy of this food at a new time with an explicit amount in the
+    /// food's own unit (e.g. 2 pc of a food previously logged as 4 pc, or 120 g
+    /// of a food previously logged as 150 g).
+    func repeated(at date: Date, quantity newQuantity: Double) -> FoodEntryDraft {
         var copy = self
         copy.id = UUID()
         copy.consumedAt = date
-        copy.quantity = quantity * max(servings, 0.01)
+        copy.quantity = max(newQuantity.isFinite ? newQuantity : quantity, 0.01)
         copy.photoPath = nil
         copy.source = .assistant
         copy.ingredients = ingredients.map { ingredient in
@@ -135,9 +148,68 @@ struct FoodEntryDraft: Identifiable, Codable, Equatable, Sendable {
         return copy
     }
 
+    /// Re-expresses this food as `count` discrete units (e.g. turning a lumped
+    /// 15 g entry of 4 crackers into `servingSize = 1 pc`, `quantity = 4 pc`),
+    /// preserving the exact total nutrition.
+    mutating func splitIntoUnits(count: Double, unit newUnit: ServingUnit = .piece) {
+        guard count.isFinite, count > 0 else { return }
+        let currentTotal = total
+        if isComposite {
+            let currentScale = NutritionMath.scaleFactor(quantity: quantity,
+                                                         servingSize: servingSize)
+            let factor = currentScale / count
+            ingredients = ingredients.map { item in
+                var scaled = item
+                scaled.quantity = max(item.quantity * factor, 0.01)
+                return scaled
+            }
+            nutritionPerServing = .zero
+        } else {
+            nutritionPerServing = currentTotal * (1 / count)
+        }
+        servingSize = 1
+        quantity = count
+        unit = newUnit
+    }
+
+    /// Detects a parenthetical unit count in a saved food name such as
+    /// `"Soda crackers (4 pieces)"` or `"Chicken nuggets (6 pcs)"` and returns
+    /// the extracted count, unit and cleaned name (`"Soda crackers"`).
+    static func inferredCountAndCleanName(from name: String) -> (count: Double, unit: ServingUnit, cleanName: String)? {
+        let pattern = #"\s*\(\s*(\d+(?:\.\d+)?)\s*(pieces?|pcs\.?|pc|biscuits?|crackers?|cookies?|slices?|eggs?|nuggets?|dumplings?|scoops?|tablespoons?|tbsp\.?|teaspoons?|tsp\.?|sticks?|bars?|buns?|wings?|rolls?|balls?)\s*\)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(name.startIndex..., in: name)
+        guard let match = regex.firstMatch(in: name, range: range),
+              let countRange = Range(match.range(at: 1), in: name),
+              let unitRange = Range(match.range(at: 2), in: name),
+              let fullRange = Range(match.range(at: 0), in: name),
+              let count = Double(name[countRange]),
+              count > 0 else {
+            return nil
+        }
+        let unitWord = name[unitRange].lowercased()
+        let unit: ServingUnit
+        if unitWord.hasPrefix("scoop") {
+            unit = .scoop
+        } else if unitWord.hasPrefix("tbsp") || unitWord.hasPrefix("tablespoon") {
+            unit = .tablespoon
+        } else if unitWord.hasPrefix("tsp") || unitWord.hasPrefix("teaspoon") {
+            unit = .teaspoon
+        } else {
+            unit = .piece
+        }
+        var cleaned = name
+        cleaned.removeSubrange(fullRange)
+        cleaned = cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return (count, unit, cleaned.isEmpty ? name : cleaned)
+    }
+
     /// Writes the draft back onto a persisted entry, reusing ingredient rows
     /// where the identifier still matches so SwiftData does not churn objects.
-    func apply(to entry: FoodEntry) {
+    /// Pass `context` to delete removed ingredient rows instead of leaving orphans.
+    func apply(to entry: FoodEntry, in context: ModelContext? = nil) {
         entry.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         entry.consumedAt = consumedAt
         entry.quantity = quantity
@@ -162,6 +234,9 @@ struct FoodEntryDraft: Identifiable, Codable, Equatable, Sendable {
             rebuilt.append(item)
         }
         entry.ingredients = rebuilt
+        for removed in existing.values {
+            context?.delete(removed)
+        }
         entry.touch()
     }
 }

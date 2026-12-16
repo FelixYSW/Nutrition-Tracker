@@ -9,8 +9,6 @@ import Charts
 /// Dashboard rings use, so an over or under day is obvious here too rather than
 /// being judged by a different scheme.
 struct TrendsView: View {
-    @Environment(\.modelContext) private var context
-
     /// Tapping a bar opens the Calendar on it: a daily bar on that day, a
     /// weekly or monthly bar on that whole week or month.
     var onSelect: (CalendarSelection) -> Void
@@ -19,17 +17,12 @@ struct TrendsView: View {
     @Query(sort: \NutritionTarget.updatedAt, order: .reverse) private var targets: [NutritionTarget]
 
     @Environment(AppRouter.self) private var router
+    @Environment(DayChangeObserver.self) private var dayObserver
 
     // Kept by the router, so the same scale and nutrient are still chosen
     // after switching to Days or another tab and back.
     private var scale: TrendScale { router.trendsScale }
     private var nutrient: Nutrient { router.trendsNutrient }
-    private var scaleBinding: Binding<TrendScale> {
-        Binding(get: { router.trendsScale }, set: { router.trendsScale = $0 })
-    }
-    private var nutrientBinding: Binding<Nutrient> {
-        Binding(get: { router.trendsNutrient }, set: { router.trendsNutrient = $0 })
-    }
 
     /// What the buckets depend on: the log, the scale and the day.
     private struct BucketsKey: Equatable {
@@ -39,7 +32,7 @@ struct TrendsView: View {
     }
     private var bucketsKey: BucketsKey {
         BucketsKey(log: FoodLibrary.signature(of: allEntries), scale: scale,
-                   day: LocalDay.start(of: .now))
+                   day: dayObserver.currentDayStart)
     }
     @State private var cachedBuckets: [TrendBucket] = []
     @State private var cachedBucketsKey: BucketsKey?
@@ -50,12 +43,12 @@ struct TrendsView: View {
     private var buckets: [TrendBucket] {
         let key = bucketsKey
         if key == cachedBucketsKey { return cachedBuckets }
-        return TrendAggregator.buckets(entries: allEntries, scale: scale, endingOn: .now)
+        return TrendAggregator.buckets(entries: allEntries, scale: scale, endingOn: dayObserver.currentDayStart)
     }
 
     /// The current range, for deciding whether the legend is worth showing.
     private var range: NutrientRange {
-        targets.effective(on: .now)?.ranges[nutrient] ?? .zero
+        targets.effective(on: dayObserver.currentDayStart)?.ranges[nutrient] ?? .zero
     }
 
     /// The range a bucket was measured against: the one in force on its last
@@ -85,19 +78,21 @@ struct TrendsView: View {
             }
         }
         .onChange(of: bucketsKey, initial: true) { _, key in
-            cachedBuckets = TrendAggregator.buckets(entries: allEntries, scale: scale, endingOn: .now)
+            cachedBuckets = TrendAggregator.buckets(entries: allEntries, scale: scale, endingOn: key.day)
             cachedBucketsKey = key
         }
     }
 
     private var controls: some View {
-        Picker("Scale", selection: scaleBinding) {
+        @Bindable var router = router
+        return Picker("Scale", selection: $router.trendsScale) {
             ForEach(TrendScale.allCases) { Text($0.displayName).tag($0) }
         }
         .pickerStyle(.segmented)
     }
 
     private var chartCard: some View {
+        @Bindable var router = router
         // Aggregated once per redraw, not once per use: it reads every entry.
         let buckets = self.buckets
         return VStack(alignment: .leading, spacing: 10) {
@@ -108,7 +103,7 @@ struct TrendsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 // The nutrient lives with the chart it changes.
-                Picker("Nutrient", selection: nutrientBinding) {
+                Picker("Nutrient", selection: $router.trendsNutrient) {
                     ForEach(Nutrient.allCases) { nutrient in
                         Label { Text(nutrient.displayName) } icon: { nutrient.icon }
                             .tag(nutrient)

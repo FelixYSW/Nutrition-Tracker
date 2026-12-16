@@ -2,6 +2,7 @@ import SwiftUI
 import AVFoundation
 import Vision
 import UIKit
+import Observation
 
 /// Live camera for measuring the fist.
 ///
@@ -15,7 +16,7 @@ struct FistCaptureView: View {
     let onCaptured: (UIImage) -> Void
     let onCancel: () -> Void
 
-    @StateObject private var camera = FistCameraController()
+    @State private var camera = FistCameraController()
     @State private var cardOK = false
     @State private var fistOK = false
     @State private var steadyFrames = 0
@@ -44,6 +45,12 @@ struct FistCaptureView: View {
         .onDisappear { camera.stop() }
         .onChange(of: camera.capturedImage) { _, image in
             if let image { onCaptured(image) }
+        }
+        .onChange(of: camera.captureFailureCount) { _, _ in
+            isCapturing = false
+        }
+        .onChange(of: camera.problem) { _, problem in
+            if problem != nil { isCapturing = false }
         }
     }
 
@@ -369,11 +376,12 @@ struct GuideCorners: Shape {
 
 /// Runs the back camera, checks frames with Vision and takes the full-size
 /// photo. Nothing is recorded or sent anywhere.
-final class FistCameraController: NSObject, ObservableObject,
+@Observable
+final class FistCameraController: NSObject,
                                   AVCaptureVideoDataOutputSampleBufferDelegate,
                                   AVCapturePhotoCaptureDelegate, @unchecked Sendable {
 
-    struct Detection: Equatable {
+    struct Detection: Equatable, Sendable {
         /// Card corners in the upright frame, 0...1 with the origin top left.
         var cardCorners: [CGPoint]?
         /// Middle of the knuckles (or the wrist) that were seen, same space.
@@ -383,25 +391,29 @@ final class FistCameraController: NSObject, ObservableObject,
         var isFocused = false
     }
 
-    let session = AVCaptureSession()
-    @Published private(set) var detection = Detection()
-    @Published private(set) var capturedImage: UIImage?
-    @Published private(set) var problem: String?
+    @ObservationIgnored let session = AVCaptureSession()
+    private(set) var detection = Detection()
+    private(set) var capturedImage: UIImage?
+    private(set) var problem: String?
+    /// Bumped whenever a capture attempt fails or the session isn't running, so
+    /// the UI resets the shutter button instead of leaving it disabled.
+    private(set) var captureFailureCount = 0
 
-    private let queue = DispatchQueue(label: "fist.camera")
-    private let stillOutput = AVCapturePhotoOutput()
-    private let videoOutput = AVCaptureVideoDataOutput()
-    private var device: AVCaptureDevice?
-    private var lastAnalysis = Date.distantPast
-    private var isConfigured = false
+    @ObservationIgnored private let queue = DispatchQueue(label: "fist.camera")
+    @ObservationIgnored private let stillOutput = AVCapturePhotoOutput()
+    @ObservationIgnored private let videoOutput = AVCaptureVideoDataOutput()
+    @ObservationIgnored private var device: AVCaptureDevice?
+    @ObservationIgnored private var lastAnalysis = Date.distantPast
+    @ObservationIgnored private var isConfigured = false
 
     func start() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             run()
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [self] granted in
-                if granted { run() } else { publishProblem("Camera access is off. Turn it on in Settings.") }
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                guard let self else { return }
+                if granted { self.run() } else { self.publishProblem("Camera access is off. Turn it on in Settings.") }
             }
         default:
             publishProblem("Camera access is off. Turn it on in Settings.")
@@ -409,23 +421,29 @@ final class FistCameraController: NSObject, ObservableObject,
     }
 
     private func run() {
-        queue.async { [self] in
-            if !isConfigured { configure() }
-            if isConfigured, !session.isRunning { session.startRunning() }
+        queue.async { [weak self] in
+            guard let self else { return }
+            if !self.isConfigured { self.configure() }
+            if self.isConfigured, !self.session.isRunning { self.session.startRunning() }
         }
     }
 
     func stop() {
-        queue.async { [self] in
-            if session.isRunning { session.stopRunning() }
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.session.isRunning { self.session.stopRunning() }
         }
     }
 
     func capturePhoto() {
-        queue.async { [self] in
-            guard session.isRunning else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.session.isRunning else {
+                Task { @MainActor [weak self] in self?.captureFailureCount += 1 }
+                return
+            }
             let settings = AVCapturePhotoSettings()
-            stillOutput.capturePhoto(with: settings, delegate: self)
+            self.stillOutput.capturePhoto(with: settings, delegate: self)
         }
     }
 
@@ -461,7 +479,7 @@ final class FistCameraController: NSObject, ObservableObject,
     }
 
     private func publishProblem(_ text: String) {
-        DispatchQueue.main.async { self.problem = text }
+        Task { @MainActor [weak self] in self?.problem = text }
     }
 
     // MARK: Frames
@@ -518,7 +536,8 @@ final class FistCameraController: NSObject, ObservableObject,
         if let device {
             result.isFocused = !device.isAdjustingFocus && !device.isAdjustingExposure
         }
-        DispatchQueue.main.async { self.detection = result }
+        let updated = result
+        Task { @MainActor [weak self] in self?.detection = updated }
     }
 
     // MARK: Photo
@@ -527,11 +546,14 @@ final class FistCameraController: NSObject, ObservableObject,
                      error: Error?) {
         guard error == nil, let data = photo.fileDataRepresentation(),
               let image = UIImage(data: data) else {
-            publishProblem("The photo couldn't be taken. Try again.")
+            Task { @MainActor [weak self] in
+                self?.captureFailureCount += 1
+                self?.problem = "The photo couldn't be taken. Try again."
+            }
             return
         }
         stop()
-        DispatchQueue.main.async { self.capturedImage = image }
+        Task { @MainActor [weak self] in self?.capturedImage = image }
     }
 }
 

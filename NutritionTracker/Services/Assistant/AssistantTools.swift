@@ -55,12 +55,12 @@ enum AssistantTool: String, CaseIterable, Codable, Sendable {
         case .repeatFoodEntry:
             "Propose logging a food from the user's log again, exactly as it was - every "
                 + "ingredient, portion and figure copied by the app. Use it whenever the user "
-                + "says they had the same food as before (\"the same overnight oats as on the "
+                + "says they had the exact same food as before (\"the same overnight oats as on the "
                 + "23rd\", \"my usual breakfast\", \"same as yesterday\"): find the entry with "
                 + "queryEntries and give its id, and when they ate it this time. Never "
-                + "rebuild such a food with addFoodEntry. If something changed (\"but with 2 "
-                + "scoops of whey\"), repeat it first, then change that item with "
-                + "editFoodEntry once it's saved. Shown as a confirmation card."
+                + "rebuild an identical repeat with addFoodEntry. If something changed (\"but with 2 "
+                + "scoops of whey\"), use addFoodEntry with the saved items copied and "
+                + "nutritionSource \"saved\", applying only the change. Shown as a confirmation card."
         case .editFoodEntry:
             "Propose changing an existing food entry, identified by its id - "
                 + "including when the user mentions something they forgot that was part "
@@ -160,8 +160,13 @@ enum AssistantTool: String, CaseIterable, Codable, Sendable {
                 "id": Self.field("string", "UUID of the entry to log again, from queryEntries."),
                 "consumedAt": Self.field("string", "When the user ate it this time, ISO 8601. "
                                          + "Omit for now."),
-                "servings": Self.field("number", "How many of that entry they had this time; "
-                                       + "1 (the default) is the same amount as before."),
+                "quantity": Self.field("number", "Exact amount eaten this time in the saved "
+                                       + "entry's own unit (e.g. 2 for 2 pc when the saved entry "
+                                       + "is in piece, or 120 for 120 g). Use this instead of "
+                                       + "servings when the user states an exact count or weight."),
+                "servings": Self.field("number", "How many times last time's amount they had; "
+                                       + "1 (the default) is the same amount as before. Ignored "
+                                       + "when quantity is given."),
                 "replacesCard": replacesCard
             ], required: ["id"])
 
@@ -173,6 +178,9 @@ enum AssistantTool: String, CaseIterable, Codable, Sendable {
                 "items": Self.array(of: item, "The complete updated component list: every "
                                     + "existing ingredient with its grams plus anything added "
                                     + "or changed. Replaces the entry's ingredients."),
+                "count": Self.field("number", "When sending items for a countable food, how many "
+                                    + "pieces/units were eaten so the app stores nutrition per 1 "
+                                    + "unit x count."),
                 "quantity": Self.field("number", "How much of the entry was eaten, in its "
                                        + "unit. To log part of it, multiply the current "
                                        + "quantity by the share eaten (half of 1 serving = 0.5)."),
@@ -290,9 +298,17 @@ enum AssistantTool: String, CaseIterable, Codable, Sendable {
     private func addFoodsSchema(item: [String: Any], replacesCard: [String: Any]?) -> [String: Any] {
         var foodFields: [String: Any] = [
             "name": Self.field("string", "Name of this one dish, drink or snack, e.g. "
-                               + "\"Tomato egg with konjac\", \"Banana\"."),
+                               + "\"Tomato egg with konjac\", \"Banana\", \"Soda crackers\". "
+                               + "Leave piece counts out of the name when setting count."),
             "items": Self.array(of: item, "Its components with their grams: one item for "
-                                + "a simple food, several only for a mixed dish.")
+                                + "a simple food, several only for a mixed dish."),
+            "count": Self.field("number", "For countable foods (biscuits, crackers, cookies, "
+                                + "eggs, slices, nuggets, dumplings, scoops, tbsp, tsp), how "
+                                + "many units were eaten (e.g. 4 for 4 crackers). The app "
+                                + "stores nutrition per 1 unit x count so any amount can be "
+                                + "logged later. Omit for weighed bulk foods."),
+            "unit": Self.field("string", "Unit for count (default \"piece\").",
+                               allowed: ["piece", "scoop", "tablespoon", "teaspoon", "serving"])
         ]
         var fields: [String: Any] = [:]
         if let replacesCard {
@@ -536,6 +552,48 @@ enum AssistantArgumentParser {
         return ServingUnit(rawValue: raw)
     }
 
+    /// Optional discrete unit count for countable foods (e.g. 4 soda crackers),
+    /// capped so a gram weight is never misread as a piece count.
+    static func parseCount(_ value: JSONValue?) -> Double? {
+        guard let count = value?.doubleValue, count.isFinite, count > 0, count <= 100 else {
+            return nil
+        }
+        return count
+    }
+
+    /// Normalises a countable unit string for `count`, defaulting to `.piece`
+    /// when omitted. Returns nil only when the caller explicitly asked for a
+    /// bulk weight/volume unit ("gram"/"millilitre"), keeping gram logging as-is.
+    static func parseCountUnit(_ value: JSONValue?) -> ServingUnit? {
+        guard let raw = value?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(), !raw.isEmpty else {
+            return .piece
+        }
+        if let exact = ServingUnit(rawValue: raw) {
+            return (exact == .gram || exact == .millilitre) ? nil : exact
+        }
+        switch raw {
+        case "pc", "pcs", "piece", "pieces", "slice", "slices", "biscuit", "biscuits",
+             "cracker", "crackers", "cookie", "cookies", "egg", "eggs", "nugget",
+             "nuggets", "dumpling", "dumplings", "stick", "sticks", "bar", "bars",
+             "bun", "buns", "roll", "rolls", "wing", "wings", "ball", "balls":
+            return .piece
+        case "scoops":
+            return .scoop
+        case "tbsp", "tablespoons":
+            return .tablespoon
+        case "tsp", "teaspoons":
+            return .teaspoon
+        case "srv", "servings":
+            return .serving
+        case "g", "grams", "ml", "millilitres", "milliliter", "milliliters":
+            return nil
+        default:
+            return .piece
+        }
+    }
+
     static func nutrition(from arguments: [String: JSONValue]) -> Nutrition {
         Nutrition(calories: arguments["calories"]?.doubleValue ?? 0,
                   protein: arguments["protein"]?.doubleValue ?? 0,
@@ -583,6 +641,10 @@ enum AssistantArgumentParser {
         }
         var draft = FoodEntryDraft(name: name, consumedAt: consumedAt, source: .assistant)
         setComponents(items, on: &draft)
+        if let count = parseCount(arguments["count"]),
+           let countUnit = parseCountUnit(arguments["unit"]) {
+            draft.splitIntoUnits(count: count, unit: countUnit)
+        }
         return draft
     }
 
@@ -606,6 +668,7 @@ enum AssistantArgumentParser {
             draft.unit = .gram
             draft.nutritionPerServing = only.nutritionPerServing
             draft.canonicalID = only.canonicalID
+            draft.provenance = only.provenance
             draft.ingredients = []
         } else {
             draft.quantity = 1
@@ -613,6 +676,7 @@ enum AssistantArgumentParser {
             draft.unit = .serving
             draft.nutritionPerServing = .zero
             draft.canonicalID = nil
+            draft.provenance = nil
             draft.ingredients = items
         }
     }

@@ -62,17 +62,23 @@ struct WeightCheckInSheet: View {
     @Environment(\.modelContext) private var context
 
     let profile: UserProfile
-    @State private var weightKg: Double = 0
-    @State private var activity: ActivityLevel = .sedentary
+    @State private var weightKg: Double
+    @State private var activity: ActivityLevel
+
+    init(profile: UserProfile) {
+        self.profile = profile
+        _weightKg = State(initialValue: profile.weightKg)
+        _activity = State(initialValue: profile.activity)
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Group {
                     Section {
-                        SliderEntryRow(title: "Weight", value: $weightKg,
-                                       range: 30...200, step: 0.5, unitLabel: "kg",
-                                       fractionDigits: 1)
+                        WeightPickerRow(title: "Weight", value: $weightKg,
+                                        range: 30...200, unitLabel: "kg",
+                                        startsExpanded: true)
                     } footer: {
                         Text("Weigh yourself in the morning, after the toilet and before eating, "
                              + "as often as you set in Settings.")
@@ -98,25 +104,21 @@ struct WeightCheckInSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Save") {
+                        let rounded = WeightPickerRow.stepped(weightKg, byTenths: 0, in: 30...200)
                         let before = NutritionTargetCalculator.calculate(profile: profile).tdee
-                        profile.weightKg = weightKg
+                        profile.weightKg = rounded
                         profile.activity = activity
                         // Always a point for today, even when the weight is
                         // the same as last time.
-                        context.recordWeight(weightKg)
+                        context.recordWeight(rounded)
                         TargetUpdater.update(for: profile, in: context, previousMaintenance: before)
                         Haptics.success()
                         dismiss()
                     }
                 }
             }
-            .onAppear {
-                weightKg = profile.weightKg
-                activity = profile.activity
-            }
         }
-        // Two fields: half height, so the page behind stays in view.
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.fraction(0.65), .large])
         .presentationDragIndicator(.visible)
     }
 }
