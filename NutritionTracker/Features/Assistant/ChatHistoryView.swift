@@ -78,7 +78,7 @@ struct ChatHistoryView: View {
                      + "is not affected.")
             }
         }
-        .onAppear { conversations = store.all() }
+        .task { conversations = await store.allAsync() }
     }
 
     /// Newest first, under Today, Yesterday, This week and Earlier headings.

@@ -68,7 +68,7 @@ struct QuantityStepper: View {
     }
 
     private func syncText() {
-        text = quantity > 0 ? AppFormatters.quantity(quantity, unit: unit) : ""
+        text = quantity > 0 ? AppFormatters.editableQuantity(quantity, unit: unit) : ""
     }
 
     private func button(symbol: String, label: String,

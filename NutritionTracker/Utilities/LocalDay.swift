@@ -67,6 +67,29 @@ enum AppFormatters {
         return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
+    /// Plain numeric text without grouping commas for text fields, so editing
+    /// values >= 1,000 never injects locale separators that interfere with typing.
+    static func editableQuantity(_ value: Double, unit: ServingUnit) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.minimumFractionDigits = 0
+        formatter.maximumFractionDigits = unit.fractionDigits
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    static func editableDecimal(_ value: Double, maxFractionDigits: Int = 2) -> String {
+        guard value.isFinite else { return "0" }
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.minimumFractionDigits = 0
+        formatter.maximumFractionDigits = maxFractionDigits
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
     /// Nutrition figures are estimates, so they are shown as whole numbers -
     /// decimal places would imply precision the pipeline cannot deliver.
     static func amount(_ value: Double) -> String {
@@ -81,6 +104,7 @@ enum AppFormatters {
     static let dayTitle: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.setLocalizedDateFormatFromTemplate("EEEEdMMMM")
         return formatter
     }()
@@ -88,6 +112,7 @@ enum AppFormatters {
     static let weekdayName: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.setLocalizedDateFormatFromTemplate("EEEE")
         return formatter
     }()
@@ -95,6 +120,7 @@ enum AppFormatters {
     static let dayAndMonth: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.setLocalizedDateFormatFromTemplate("dMMMM")
         return formatter
     }()
@@ -102,6 +128,7 @@ enum AppFormatters {
     static let monthAndYear: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.setLocalizedDateFormatFromTemplate("MMMMyyyy")
         return formatter
     }()
@@ -109,6 +136,7 @@ enum AppFormatters {
     static let shortDay: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.setLocalizedDateFormatFromTemplate("dMMM")
         return formatter
     }()
@@ -116,6 +144,7 @@ enum AppFormatters {
     static let time: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.timeStyle = .short
         formatter.dateStyle = .none
         return formatter

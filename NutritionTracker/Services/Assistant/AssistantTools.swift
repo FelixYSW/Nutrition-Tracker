@@ -55,12 +55,12 @@ enum AssistantTool: String, CaseIterable, Codable, Sendable {
         case .repeatFoodEntry:
             "Propose logging a food from the user's log again, exactly as it was - every "
                 + "ingredient, portion and figure copied by the app. Use it whenever the user "
-                + "says they had the same food as before (\"the same overnight oats as on the "
+                + "says they had the exact same food as before (\"the same overnight oats as on the "
                 + "23rd\", \"my usual breakfast\", \"same as yesterday\"): find the entry with "
                 + "queryEntries and give its id, and when they ate it this time. Never "
-                + "rebuild such a food with addFoodEntry. If something changed (\"but with 2 "
-                + "scoops of whey\"), repeat it first, then change that item with "
-                + "editFoodEntry once it's saved. Shown as a confirmation card."
+                + "rebuild an identical repeat with addFoodEntry. If something changed (\"but with 2 "
+                + "scoops of whey\"), use addFoodEntry with the saved items copied and "
+                + "nutritionSource \"saved\", applying only the change. Shown as a confirmation card."
         case .editFoodEntry:
             "Propose changing an existing food entry, identified by its id - "
                 + "including when the user mentions something they forgot that was part "
@@ -606,6 +606,7 @@ enum AssistantArgumentParser {
             draft.unit = .gram
             draft.nutritionPerServing = only.nutritionPerServing
             draft.canonicalID = only.canonicalID
+            draft.provenance = only.provenance
             draft.ingredients = []
         } else {
             draft.quantity = 1
@@ -613,6 +614,7 @@ enum AssistantArgumentParser {
             draft.unit = .serving
             draft.nutritionPerServing = .zero
             draft.canonicalID = nil
+            draft.provenance = nil
             draft.ingredients = items
         }
     }

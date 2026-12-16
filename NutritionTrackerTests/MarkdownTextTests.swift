@@ -47,4 +47,25 @@ final class MarkdownTextTests: XCTestCase {
         XCTAssertEqual(MarkdownText.blocks(from: "2 eggs and toast"), [.paragraph("2 eggs and toast")])
         XCTAssertEqual(MarkdownText.blocks(from: "12.5 g of fat"), [.paragraph("12.5 g of fat")])
     }
+
+    func testMarkdownTableIsParsed() {
+        let blocks = MarkdownText.blocks(from: """
+        ## Summary
+        | Food | Kcal | Protein |
+        | --- | ---: | ---: |
+        | Chicken rice | 580 | 32 g |
+        | Teh O kosong | 0 | 0 g |
+        """)
+        XCTAssertEqual(blocks, [
+            .heading("Summary"),
+            .table(headers: ["Food", "Kcal", "Protein"], rows: [
+                ["Chicken rice", "580", "32 g"],
+                ["Teh O kosong", "0", "0 g"]
+            ])
+        ])
+
+        // A single line with a pipe and no separator row stays a plain paragraph.
+        XCTAssertEqual(MarkdownText.blocks(from: "Option A | Option B"),
+                       [.paragraph("Option A | Option B")])
+    }
 }

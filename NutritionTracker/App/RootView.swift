@@ -62,10 +62,9 @@ struct RootView: View {
     @AppStorage("targetFormulaVersion") private var appliedFormulaVersion = 1
 
     private func refreshTargetsIfFormulaChanged() {
-        guard appliedFormulaVersion < Self.targetFormulaVersion else { return }
-        if let profile = profiles.first, !targets.isEmpty {
-            TargetUpdater.update(for: profile, in: context)
-        }
+        guard appliedFormulaVersion < Self.targetFormulaVersion,
+              let profile = profiles.first, !targets.isEmpty else { return }
+        TargetUpdater.update(for: profile, in: context)
         appliedFormulaVersion = Self.targetFormulaVersion
     }
 }
@@ -80,10 +79,8 @@ struct MainTabView: View {
     @Environment(AppRouter.self) private var router
 
     var body: some View {
-        TabView(selection: Binding(
-            get: { router.selectedTab },
-            set: { router.selectedTab = $0 }
-        )) {
+        @Bindable var router = router
+        TabView(selection: $router.selectedTab) {
             DashboardView()
                 .tabItem { Label("Today", systemImage: "chart.pie.fill") }
                 .tag(AppRouter.Tab.dashboard)

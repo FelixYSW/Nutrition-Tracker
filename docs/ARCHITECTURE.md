@@ -7,8 +7,10 @@ These notes cover how data moves through the app and why it is built that way. T
 ```
 UserProfile          1 row. Body data, goal, activity, plus a snapshot of the
                      inputs used when targets were last calculated.
-NutritionTarget      1 row. Five NutrientRange values, each holding min, max and
-                     minManuallyModified / maxManuallyModified.
+NutritionTarget      One row per day targets change (historical). Five
+                     NutrientRange values, each holding min, max and
+                     minManuallyModified / maxManuallyModified, plus optional
+                     maintenanceCalories. Looked up via `effective(on:)`.
 FoodEntry            One per logged food. Has a consumedAt timestamp and no meal type.
   └─ IngredientItem  Zero or more (cascade delete). Has an explicit `position`,
                      because SwiftData does not keep to-many order.

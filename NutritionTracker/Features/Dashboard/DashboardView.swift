@@ -14,14 +14,9 @@ struct DashboardView: View {
 
     @Query private var profiles: [UserProfile]
     @Query private var targets: [NutritionTarget]
-    @Query(sort: \FoodEntry.consumedAt, order: .reverse) private var allEntries: [FoodEntry]
 
     @State private var isShowingSettings = false
     @State private var isShowingWeightCheckIn = false
-    /// "Later" on the check-in card hides it for a few days.
-    @AppStorage("weightCheckIn.snoozedUntil") private var checkInSnoozedUntil = 0.0
-    @AppStorage(UserProfile.checkInIntervalKey)
-    private var checkInIntervalDays = UserProfile.defaultCheckInIntervalDays
     @State private var editingDraft: FoodEntryDraft?
     @State private var entryPendingDeletion: FoodEntry?
 
@@ -41,69 +36,21 @@ struct DashboardView: View {
     private var shownDay: Date { min(pickedDay ?? today, today) }
     private var isShowingToday: Bool { shownDay >= today }
 
-    private var entries: [FoodEntry] {
-        LocalDay.entries(allEntries, on: shownDay)
-    }
-
-    private var consumed: Nutrition {
-        LocalDay.total(entries)
-    }
-
-    private var ranges: NutritionTargetRanges {
-        // The ranges that applied on the day shown, not today's.
-        targets.effective(on: shownDay)?.ranges ?? .zero
-    }
-
-    /// What the body was estimated to use on the day shown, for the balance
-    /// row: the figure saved with that day's ranges, or the profile's for
-    /// records saved before it was kept.
-    private var maintenance: Double? {
-        guard let target = targets.effective(on: shownDay) else { return nil }
-        if let saved = target.maintenanceCalories { return saved }
-        // Saved before maintenance was kept. The profile still matches that
-        // record only while it is the newest; after a later change the profile
-        // would give today's figure for a past day, so nothing is shown.
-        guard target === targets.max(by: { $0.createdAt < $1.createdAt }) else { return nil }
-        return profiles.first.map { NutritionTargetCalculator.calculate(profile: $0).tdee }
-    }
-
-    /// An earlier day was measured against ranges that have since changed.
-    private var shownDayRangeNote: String? {
-        guard !isShowingToday,
-              let then = targets.effective(on: shownDay)?.ranges,
-              let now = targets.effective(on: today)?.ranges,
-              then != now else { return nil }
-        return "Ranges as they were on this day: \(AppFormatters.range(then.calories)) kcal. "
-            + "Today's are \(AppFormatters.range(now.calories)) kcal."
-    }
-
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AppTheme.pageSpacing) {
                     header
                     dayControls
-                    CalorieHeroCard(consumed: consumed.calories, range: ranges.calories,
-                                    isDayOver: !isShowingToday, maintenance: maintenance)
-                    if let note = shownDayRangeNote {
-                        Label(note, systemImage: "clock.arrow.circlepath")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    ringsCard
-                    if isShowingToday, let profile = profiles.first,
-                       profile.isCheckInDue(intervalDays: checkInIntervalDays),
-                       Date.now.timeIntervalSinceReferenceDate >= checkInSnoozedUntil {
-                        WeightCheckInCard(profile: profile,
-                                          onUpdate: { isShowingWeightCheckIn = true },
-                                          onLater: { snoozeCheckIn() },
-                                          onShowGraph: {
-                                              router.calendarSection = .weight
-                                              router.selectedTab = .calendar
-                                          })
-                    }
-                    entriesSection
+                    DashboardDayContent(
+                        shownDay: shownDay,
+                        today: today,
+                        isShowingToday: isShowingToday,
+                        profiles: profiles,
+                        targets: targets,
+                        onShowWeightCheckIn: { isShowingWeightCheckIn = true },
+                        onEdit: { editingDraft = FoodEntryDraft(entry: $0) },
+                        onDelete: { entryPendingDeletion = $0 })
                 }
                 .appPageContent()
             }
@@ -159,44 +106,39 @@ struct DashboardView: View {
 
     /// Back a day, forward a day (never past today), and back to today.
     private var dayControls: some View {
-        HStack(spacing: 10) {
-            GlassIconButton(systemImage: "chevron.left", label: "Previous day") {
-                step(by: -1)
-            }
-            GlassIconButton(systemImage: "chevron.right", label: "Next day") {
-                step(by: 1)
-            }
-            .disabled(isShowingToday)
-            .opacity(isShowingToday ? 0.35 : 1)
+        AppGlassContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                GlassIconButton(systemImage: "chevron.left", label: "Previous day") {
+                    step(by: -1)
+                }
+                GlassIconButton(systemImage: "chevron.right", label: "Next day") {
+                    step(by: 1)
+                }
+                .disabled(isShowingToday)
+                .opacity(isShowingToday ? 0.35 : 1)
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-            // Always in place, so the row never shifts. Drawn like the day
-            // arrows - the same glass and ink - and faded and disabled while
-            // today is already showing, like the forward arrow.
-            Button {
-                withAnimation(.snappy) { pickedDay = nil }
-                Haptics.selection()
-            } label: {
-                Text("Today")
-                    .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                    .foregroundStyle(AppTheme.accent)
-                    .padding(.horizontal, 18)
-                    .frame(minHeight: AppTheme.minimumTapTarget)
-                    .appGlass(in: Capsule(), interactive: true)
-                    .contentShape(Capsule())
+                // Always in place, so the row never shifts. Drawn like the day
+                // arrows - the same glass and ink - and faded and disabled while
+                // today is already showing, like the forward arrow.
+                Button {
+                    withAnimation(.snappy) { pickedDay = nil }
+                    Haptics.selection()
+                } label: {
+                    Text("Today")
+                        .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                        .foregroundStyle(AppTheme.accent)
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: AppTheme.minimumTapTarget)
+                        .appGlass(in: Capsule(), interactive: !isShowingToday)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isShowingToday)
+                .opacity(isShowingToday ? 0.35 : 1)
+                .accessibilityLabel("Back to today")
             }
-            .buttonStyle(.plain)
-            .disabled(isShowingToday)
-            .opacity(isShowingToday ? 0.35 : 1)
-            .accessibilityLabel("Back to today")
-        }
-    }
-
-    private func snoozeCheckIn() {
-        let threeDays: TimeInterval = 3 * 24 * 60 * 60
-        withAnimation(.snappy) {
-            checkInSnoozedUntil = Date.now.addingTimeInterval(threeDays).timeIntervalSinceReferenceDate
         }
     }
 
@@ -210,13 +152,134 @@ struct DashboardView: View {
         Haptics.selection()
     }
 
-    private var ringsCard: some View {
-        // Worked out once, not once per ring: each read filters the whole log.
-        let consumed = self.consumed
+    private func delete(_ entry: FoodEntry) {
+        if let photoPath = entry.photoPath {
+            ImageStore.delete(relativePath: photoPath)
+        }
+        context.delete(entry)
+        try? context.save()
+        Haptics.success()
+    }
+}
+
+/// Day-scoped SwiftData view so Today only fetches and observes the entries
+/// belonging to `shownDay` (with `ingredients` prefetched) instead of scanning
+/// the entire food history on every update.
+private struct DashboardDayContent: View {
+    @Environment(AppRouter.self) private var router
+
+    let shownDay: Date
+    let today: Date
+    let isShowingToday: Bool
+    let profiles: [UserProfile]
+    let targets: [NutritionTarget]
+    let onShowWeightCheckIn: () -> Void
+    let onEdit: (FoodEntry) -> Void
+    let onDelete: (FoodEntry) -> Void
+
+    @Query private var entries: [FoodEntry]
+
+    /// "Later" on the check-in card hides it for a few days.
+    @AppStorage("weightCheckIn.snoozedUntil") private var checkInSnoozedUntil = 0.0
+    @AppStorage(UserProfile.checkInIntervalKey)
+    private var checkInIntervalDays = UserProfile.defaultCheckInIntervalDays
+
+    init(shownDay: Date,
+         today: Date,
+         isShowingToday: Bool,
+         profiles: [UserProfile],
+         targets: [NutritionTarget],
+         onShowWeightCheckIn: @escaping () -> Void,
+         onEdit: @escaping (FoodEntry) -> Void,
+         onDelete: @escaping (FoodEntry) -> Void) {
+        self.shownDay = shownDay
+        self.today = today
+        self.isShowingToday = isShowingToday
+        self.profiles = profiles
+        self.targets = targets
+        self.onShowWeightCheckIn = onShowWeightCheckIn
+        self.onEdit = onEdit
+        self.onDelete = onDelete
+
+        let interval = LocalDay.interval(containing: shownDay)
+        let start = interval.start
+        let end = interval.end
+        var descriptor = FetchDescriptor<FoodEntry>(
+            predicate: #Predicate<FoodEntry> { $0.consumedAt >= start && $0.consumedAt < end },
+            sortBy: [SortDescriptor(\.consumedAt, order: .reverse)]
+        )
+        descriptor.relationshipKeyPathsForPrefetching = [\.ingredients]
+        _entries = Query(descriptor)
+    }
+
+    private var ranges: NutritionTargetRanges {
+        // The ranges that applied on the day shown, not today's.
+        targets.effective(on: shownDay)?.ranges ?? .zero
+    }
+
+    /// What the body was estimated to use on the day shown, for the balance
+    /// row: the figure saved with that day's ranges, or the profile's for
+    /// records saved before it was kept.
+    private var maintenance: Double? {
+        guard let target = targets.effective(on: shownDay) else { return nil }
+        if let saved = target.maintenanceCalories { return saved }
+        // Saved before maintenance was kept. The profile still matches that
+        // record only while it is the newest; after a later change the profile
+        // would give today's figure for a past day, so nothing is shown.
+        guard target === targets.max(by: { $0.createdAt < $1.createdAt }) else { return nil }
+        return profiles.first.map { NutritionTargetCalculator.calculate(profile: $0).tdee }
+    }
+
+    /// An earlier day was measured against ranges that have since changed.
+    private var shownDayRangeNote: String? {
+        guard !isShowingToday,
+              let then = targets.effective(on: shownDay)?.ranges,
+              let now = targets.effective(on: today)?.ranges,
+              then != now else { return nil }
+        return "Ranges as they were on this day: \(AppFormatters.range(then.calories)) kcal. "
+            + "Today's are \(AppFormatters.range(now.calories)) kcal."
+    }
+
+    var body: some View {
+        let consumed = LocalDay.total(entries)
         let ranges = self.ranges
+
+        VStack(alignment: .leading, spacing: AppTheme.pageSpacing) {
+            CalorieHeroCard(consumed: consumed.calories, range: ranges.calories,
+                            isDayOver: !isShowingToday, maintenance: maintenance)
+            if let note = shownDayRangeNote {
+                Label(note, systemImage: "clock.arrow.circlepath")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            ringsCard(consumed: consumed, ranges: ranges)
+            if isShowingToday, let profile = profiles.first,
+               profile.isCheckInDue(intervalDays: checkInIntervalDays),
+               Date.now.timeIntervalSinceReferenceDate >= checkInSnoozedUntil {
+                WeightCheckInCard(profile: profile,
+                                  onUpdate: onShowWeightCheckIn,
+                                  onLater: { snoozeCheckIn() },
+                                  onShowGraph: {
+                                      router.calendarSection = .weight
+                                      router.selectedTab = .calendar
+                                  })
+            }
+            entriesSection
+        }
+    }
+
+    private func snoozeCheckIn() {
+        let threeDays: TimeInterval = 3 * 24 * 60 * 60
+        withAnimation(.snappy) {
+            checkInSnoozedUntil = Date.now.addingTimeInterval(threeDays).timeIntervalSinceReferenceDate
+        }
+    }
+
+    private func ringsCard(consumed: Nutrition, ranges: NutritionTargetRanges) -> some View {
         // Four small rings in one row: protein, carbs, fat and fibre. Calories
         // get the hero card above.
-        return HStack(alignment: .top, spacing: 4) {
+        HStack(alignment: .top, spacing: 4) {
             ForEach([Nutrient.protein, .carbs, .fat, .fibre]) { nutrient in
                 CompactMacroRing(nutrient: nutrient,
                                  consumed: consumed[nutrient],
@@ -234,8 +297,7 @@ struct DashboardView: View {
     }
 
     private var entriesSection: some View {
-        let entries = self.entries
-        return VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
             AppSectionHeading(title: isShowingToday ? "Today's food" : "Food log",
                               trailing: entries.isEmpty ? nil : "\(entries.count)")
 
@@ -257,20 +319,11 @@ struct DashboardView: View {
             } else {
                 ForEach(entries) { entry in
                     FoodEntryCard(entry: entry,
-                                  onEdit: { editingDraft = FoodEntryDraft(entry: entry) },
-                                  onDelete: { entryPendingDeletion = entry })
+                                  onEdit: { onEdit(entry) },
+                                  onDelete: { onDelete(entry) })
                 }
             }
         }
-    }
-
-    private func delete(_ entry: FoodEntry) {
-        if let photoPath = entry.photoPath {
-            ImageStore.delete(relativePath: photoPath)
-        }
-        context.delete(entry)
-        try? context.save()
-        Haptics.success()
     }
 }
 
@@ -319,7 +372,11 @@ struct EditEntrySheet: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
 
-    @State var draft: FoodEntryDraft
+    @State private var draft: FoodEntryDraft
+
+    init(draft: FoodEntryDraft) {
+        _draft = State(initialValue: draft)
+    }
 
     var body: some View {
         NavigationStack {
@@ -356,7 +413,7 @@ struct EditEntrySheet: View {
             dismiss()
             return
         }
-        draft.apply(to: entry)
+        draft.apply(to: entry, in: context)
         try? context.save()
         Haptics.success()
         dismiss()

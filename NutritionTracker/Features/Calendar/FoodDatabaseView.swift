@@ -117,13 +117,17 @@ struct FoodDatabaseView: View {
                 .submitLabel(.search)
             if !ownQuery.isEmpty {
                 Button { ownQuery = "" } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: AppTheme.minimumTapTarget, height: AppTheme.minimumTapTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear search")
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.leading, 14)
+        .padding(.trailing, ownQuery.isEmpty ? 14 : 4)
         .frame(minHeight: AppTheme.minimumTapTarget)
         .background(AppTheme.cardBackground, in: Capsule())
     }

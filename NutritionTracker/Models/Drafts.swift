@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 
 /// Editable, non-persisted representation of a food about to be saved.
 ///
@@ -21,6 +22,9 @@ struct FoodEntryDraft: Identifiable, Codable, Equatable, Sendable {
     var canonicalID: String?
     /// Carried through from the photo pipeline so the review UI can show it.
     var confidence: Double?
+    /// Where a single-item assistant draft's figures came from (label/brand/estimate),
+    /// kept when a one-item proposal is flattened out of `ingredients`.
+    var provenance: NutritionProvenance? = nil
     /// The pipeline's raw `PhotoAnalysisResult`, JSON-encoded, kept so the
     /// user's confirmed version can be paired with it as a correction record
     /// (spec section 24). Never persisted on the entry itself.
@@ -85,7 +89,8 @@ struct FoodEntryDraft: Identifiable, Codable, Equatable, Sendable {
          quantity: Double = 1, servingSize: Double = 1, unit: ServingUnit = .serving,
          nutritionPerServing: Nutrition = .zero, ingredients: [IngredientDraft] = [],
          source: FoodSource = .manual, photoPath: String? = nil,
-         barcode: String? = nil, canonicalID: String? = nil, confidence: Double? = nil) {
+         barcode: String? = nil, canonicalID: String? = nil, confidence: Double? = nil,
+         provenance: NutritionProvenance? = nil) {
         self.id = id
         self.name = name
         self.consumedAt = consumedAt
@@ -99,6 +104,7 @@ struct FoodEntryDraft: Identifiable, Codable, Equatable, Sendable {
         self.barcode = barcode
         self.canonicalID = canonicalID
         self.confidence = confidence
+        self.provenance = provenance
     }
 
     /// Round-trips an existing entry into an editable draft.
@@ -137,7 +143,8 @@ struct FoodEntryDraft: Identifiable, Codable, Equatable, Sendable {
 
     /// Writes the draft back onto a persisted entry, reusing ingredient rows
     /// where the identifier still matches so SwiftData does not churn objects.
-    func apply(to entry: FoodEntry) {
+    /// Pass `context` to delete removed ingredient rows instead of leaving orphans.
+    func apply(to entry: FoodEntry, in context: ModelContext? = nil) {
         entry.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         entry.consumedAt = consumedAt
         entry.quantity = quantity
@@ -162,6 +169,9 @@ struct FoodEntryDraft: Identifiable, Codable, Equatable, Sendable {
             rebuilt.append(item)
         }
         entry.ingredients = rebuilt
+        for removed in existing.values {
+            context?.delete(removed)
+        }
         entry.touch()
     }
 }

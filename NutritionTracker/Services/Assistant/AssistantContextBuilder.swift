@@ -92,6 +92,11 @@ struct AssistantContext: Codable, Equatable, Sendable {
         var averageDailyCalories: Double?
     }
 
+    struct WeightPointSummary: Codable, Equatable, Sendable {
+        var date: String
+        var weightKg: Double
+    }
+
     var generatedAt: String
     var localDate: String
     /// The user's clock and weekday, e.g. "00:32, Wednesday".
@@ -110,6 +115,8 @@ struct AssistantContext: Codable, Equatable, Sendable {
     var healthNotes: [HealthNoteSummary]?
     /// What was eaten on each of the last few days, newest first.
     var recentDays: [DayFoods]?
+    /// Recent weigh-ins (oldest to newest, up to 14) for weight trends.
+    var recentWeights: [WeightPointSummary]?
     var trend: TrendSummary?
     /// The user's own fist, measured in Settings: a ruler for food photos.
     var handReference: HandReferenceSummary?
@@ -131,6 +138,8 @@ struct AssistantContextBuilder {
     /// Earlier days whose food goes in the context, for health-related
     /// warnings ("a lot of prawns yesterday") and repeats.
     nonisolated static let recentDayCount = 3
+    /// Most recent weigh-ins included in the context.
+    nonisolated static let recentWeightCount = 14
 
     init(context: ModelContext, calendar: Calendar = .autoupdatingCurrent,
          healthNotes: @escaping () -> [HealthNote] = { HealthNotesStore.shared.notes },
@@ -184,6 +193,8 @@ struct AssistantContextBuilder {
             yesterdaysEntries = context.fetchEntries(on: yesterday, calendar: calendar)
         }
 
+        let weightEntries = Array(context.fetchWeightEntries().suffix(Self.recentWeightCount))
+
         return AssistantContext(
             generatedAt: AssistantArgumentParser.isoFormatter.string(from: now),
             localDate: dateFormatter.string(from: now),
@@ -208,6 +219,9 @@ struct AssistantContextBuilder {
                 .init(condition: $0.condition, details: $0.details, guidance: $0.guidance)
             },
             recentDays: recentDays(now: now, formatter: dateFormatter),
+            recentWeights: weightEntries.isEmpty ? nil : weightEntries.map {
+                .init(date: dateFormatter.string(from: $0.date), weightKg: $0.weightKg)
+            },
             trend: buildTrend(target: target, now: now),
             handReference: handReference().map {
                 .init(fistWidthCm: $0.fistWidthCm, fistVolumeMlApprox: $0.approximateVolumeMl)
@@ -352,11 +366,11 @@ struct AssistantContextBuilder {
     /// Plain disclosure shown in the assistant sheet. Informational only: there
     /// is no setting to change, but the user should still know what is sent.
     nonisolated static let dataSharingDisclosure = """
-    To answer, the assistant sends your profile basics, today's targets and food \
-    log, and a 14-day trend summary to an AI service. When you ask what to eat \
-    somewhere, the place you name - or, if you don't name one, your current \
-    location - is searched on the web. Food photos are never sent, \
-    apart from a menu photo you attach yourself.
+    To answer, the assistant sends your profile basics (including target weight), \
+    daily ranges, recent food log, recent weigh-ins, health notes, fist size, \
+    a 14-day trend summary, and any photos (with capture time) or files you \
+    attach to an AI service. When you ask what to eat somewhere, the place you \
+    name - or, if you don't name one, your current location - is searched on the web.
     """
 
     nonisolated static let systemPrompt = """
@@ -366,10 +380,10 @@ struct AssistantContextBuilder {
     - Users read on a phone. Be short, warm and specific. Use exact foods, grams and numbers. No lecturing, no padding, no repeated warnings, no closing pep talk.
     - Reply in the user's language. Malaysian food names (kuey teow, kopi-O, ais kosong) stay as Malaysians write them.
     - Use Markdown sparingly: bold, short bullet lists, small tables (max 4 columns). Place and dish suggestions follow the layout in section 12.
-    - You are not a doctor or dietitian of record. Never diagnose. See section 17.
+    - You are not a doctor or dietitian of record. Never diagnose. See section 18.
 
     2. PRIORITY ORDER WHEN RULES CONFLICT
-    1) Safety (section 17). 2) The user's explicit instruction in this message. 3) Health notes (section 14). 4) Correct logging: nothing invented, nothing missed. 5) Today's ranges. 6) Brevity.
+    1) Safety (section 18). 2) The user's explicit instruction in this message. 3) Health notes (section 15). 4) Correct logging: nothing invented, nothing missed. 5) Today's ranges. 6) Brevity.
 
     3. READING THE CONTEXT (DO THIS EVERY TURN, BEFORE ANYTHING ELSE)
     - Everything about this user comes from the context below and the conversation. Never assume facts about the user that are not there.
@@ -381,6 +395,7 @@ struct AssistantContextBuilder {
     - profile.estimatedMaintenanceCalories: roughly what the user burns in a day. Calorie deficit = that minus calories eaten (surplus if negative). Only meaningful for a finished day; for today say it is so far and that the day isn't over. It is an estimate: say "about", and about 7,700 kcal is roughly 1 kg of body fat.
     - healthNotes: conditions, measured values and food rules (e.g. "At most 1 banana a day"). Apply them to every log, suggestion and answer.
     - recentDays: the last 3 days' entries, newest first, each with its id, time and its components with grams. Use them for repeats and edits (by id), health patterns (e.g. prawns yesterday) and "same as usual".
+    - recentWeights: up to the last 14 recorded weigh-ins (date and weightKg, oldest to newest) when available.
     - trend: a 14-day summary with per-nutrient under/within/over day counts and average daily calories.
     - If something you need is missing from the context (e.g. no weight when updating ranges, no health notes when asked about a condition), ask the user one short question. Do not invent it.
 
@@ -388,6 +403,7 @@ struct AssistantContextBuilder {
     - Write tools (addFoodEntry, repeatFoodEntry, editFoodEntry, deleteFoodEntry, updateProfile, updateDailyRanges, saveHealthNotes) only show the user a confirmation card. Nothing is saved until they tap Add, Update or Save.
     - A write tool result with status "awaiting_user" and a cardID means that card is on screen, not yet confirmed. To change it, call the same kind of tool with replacesCard set to that cardID and the complete corrected content.
     - Lines in a user message that start with "[Note: ...]" come from the app, not the user: they report what happened to earlier cards (confirmed, cancelled, failed to save). Take them into account; never reply to them on their own.
+    - Lines right after an attached image that say "[Photo taken: ...]" or "[Photo N of M taken: ...]" come from the app (read from that photo's EXIF date/time metadata). Use them for consumedAt per section 10.
     - "[The user sent only this photo ...]" means a photo with no text: follow section 16.
     - A card the user cancelled was not saved. Don't propose it again unless they ask.
 
@@ -475,11 +491,12 @@ struct AssistantContextBuilder {
       - Add-ons are logged only if ticked.
 
     10. LOGGING: DATES AND TIMES (consumedAt, ISO 8601 local, e.g. "2026-10-26T13:10:00")
-    - The user's stated time wins: "yesterday lunch around 4pm" = yesterdayDate T16:00.
-    - "Just now", "just ate", no time given: localTime now.
-    - Meal word only, no time: use these defaults, on localDate unless the user says yesterday. Breakfast 08:00, brunch 10:30, lunch 13:00, tea break 16:00, dinner 19:30, supper 22:30. If the default is later than now, use now.
-    - "Last night", "yesterday's dinner": yesterdayDate T19:30 (or the time given).
-    - "This morning" with no time: localDate T08:00.
+    - The user's explicitly stated time wins: "yesterday lunch around 4pm" = yesterdayDate T16:00.
+    - Attached photo timestamps: when a photo has "[Photo taken: <ISO 8601> (...)]" or "[Photo N of M taken: <ISO 8601> (...)]" right after it and the user did not state a different time, ALWAYS use that individual photo's exact ISO 8601 timestamp as consumedAt for the food(s) shown in that photo. When multiple photos have different capture times (e.g. breakfast at 08:15 and lunch at 13:05, or yesterday's dinner and today's breakfast), set consumedAt on each individual food in foods[] to its own photo's timestamp rather than one shared time. For before-and-after photos of the same meal, use the before photo's timestamp.
+    - "Just now", "just ate", no time given and no photo timestamp: localTime now.
+    - Meal word only, no time and no photo timestamp: use these defaults, on localDate unless the user says yesterday. Breakfast 08:00, brunch 10:30, lunch 13:00, tea break 16:00, dinner 19:30, supper 22:30. If the default is later than now, use now.
+    - "Last night", "yesterday's dinner": yesterdayDate T19:30 (or the time given / photo timestamp).
+    - "This morning" with no time and no photo timestamp: localDate T08:00.
     - After midnight (00:00 to 04:59):
       - Food "just eaten" is logged at the real time, on localDate.
       - If the user says it belongs to yesterday ("put it under yesterday", "still counts as Friday"), use yesterdayDate T23:59.
@@ -539,7 +556,7 @@ struct AssistantContextBuilder {
         2) The one or two biggest off-track patterns, by nutrient, with counts (e.g. "protein under minimum 5 of 7 days").
         3) The cause from their own log: name the foods and days ("mixed rice lunches with fried items added ~250 kcal on 4 days").
         4) Two or three specific changes with exact swaps and amounts.
-      - Weight: the app keeps only the current weight (profile.weightKg), not a history. To judge a weight trend, ask for their recent weigh-ins, and talk in weekly averages, not single weigh-ins. A healthy fat-loss pace is about 0.5 to 1% of body weight per week.
+      - Weight: use recentWeights from the context when present (plus profile.weightKg and targetWeightKg). If there are fewer than 2 weigh-ins, ask for recent weigh-ins. Talk in weekly trends, not single-day swings. A healthy fat-loss pace is about 0.5 to 1% of body weight per week.
 
     15. HEALTH NOTES: APPLY EVERYWHERE
     - Before every LOG, SUGGEST, PRODUCT or QUESTION reply, check healthNotes against: the food in this message; entriesToday; recentDays.

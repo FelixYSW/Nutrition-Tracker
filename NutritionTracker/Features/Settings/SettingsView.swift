@@ -26,7 +26,6 @@ struct SettingsView: View {
     @AppStorage(UserProfile.checkInIntervalKey)
     private var checkInIntervalDays = UserProfile.defaultCheckInIntervalDays
 
-    private var settings: AppSettings { context.loadAppSettings() }
     private var profile: UserProfile? { profiles.first }
     private var target: NutritionTarget? {
         targets.sorted { $0.updatedAt > $1.updatedAt }.first
@@ -520,13 +519,20 @@ struct ProfileEditorView: View {
     /// opens, so closing it only recalculates if something relevant changed.
     @State private var originalInputs: TargetInputs?
 
+    private var dobRange: ClosedRange<Date> {
+        let calendar = Calendar.autoupdatingCurrent
+        let earliest = calendar.date(byAdding: .year, value: -100, to: .now) ?? .distantPast
+        let latest = calendar.date(byAdding: .year, value: -13, to: .now) ?? .now
+        return earliest...latest
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Group {
                     Section("Body") {
                         DatePicker("Date of birth", selection: $profile.dateOfBirth,
-                                   displayedComponents: .date)
+                                   in: dobRange, displayedComponents: .date)
                         SliderEntryRow(title: "Height", value: $profile.heightCm,
                                        range: 120...220, step: 1, unitLabel: "cm")
                         SliderEntryRow(title: "Weight", value: $profile.weightKg,
@@ -541,6 +547,17 @@ struct ProfileEditorView: View {
                                 get: { profile.targetWeightKg ?? profile.weightKg },
                                 set: { profile.targetWeightKg = $0 }),
                                            range: 30...200, step: 0.5, unitLabel: "kg",
+                                           fractionDigits: 1)
+                        }
+                        Toggle("Body fat %", isOn: Binding(
+                            get: { profile.bodyFatPercent != nil },
+                            set: { profile.bodyFatPercent = $0 ? 20 : nil }))
+                            .tint(AppTheme.nativeSwitch)
+                        if profile.bodyFatPercent != nil {
+                            SliderEntryRow(title: "Body fat", value: Binding(
+                                get: { profile.bodyFatPercent ?? 20 },
+                                set: { profile.bodyFatPercent = $0 }),
+                                           range: 5...60, step: 0.5, unitLabel: "%",
                                            fractionDigits: 1)
                         }
                         Picker("Sex", selection: Binding(

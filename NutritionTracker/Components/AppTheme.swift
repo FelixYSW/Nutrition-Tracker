@@ -324,6 +324,27 @@ extension View {
     }
 }
 
+/// Groups sibling Liquid Glass controls into a single `GlassEffectContainer`
+/// on iOS 26+ for single-pass rendering and native glass blending.
+struct AppGlassContainer<Content: View>: View {
+    var spacing: CGFloat = 10
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+        #else
+        content()
+        #endif
+    }
+}
+
 // MARK: - Button styles
 
 /// Filled sky-blue capsule with dark text.
@@ -349,14 +370,16 @@ struct PrimaryButtonStyle: ButtonStyle {
 
 /// Glass capsule with blue text, for secondary actions.
 struct SecondaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(.subheadline, design: .rounded).weight(.semibold))
-            .foregroundStyle(AppTheme.accent)
+            .foregroundStyle(isEnabled ? AppTheme.accent : Color.secondary)
             .frame(minHeight: AppTheme.minimumTapTarget)
             .padding(.horizontal, 18)
-            .appGlass(in: Capsule())
-            .opacity(configuration.isPressed ? 0.8 : 1)
+            .appGlass(in: Capsule(), interactive: isEnabled)
+            .opacity(!isEnabled ? 0.55 : (configuration.isPressed ? 0.8 : 1))
             .contentShape(Capsule())
     }
 }
@@ -585,10 +608,18 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     /// Like `colorScheme`, but "System" becomes the phone's actual setting
     /// instead of nil. For sheets: going back to nil while a sheet is open
     /// leaves it stuck in the previous scheme until it is reopened.
+    @MainActor
     var resolvedColorScheme: ColorScheme {
         if let colorScheme { return colorScheme }
         #if canImport(UIKit)
-        return UIScreen.main.traitCollection.userInterfaceStyle == .dark ? .dark : .light
+        let style = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?
+            .traitCollection.userInterfaceStyle
+            ?? UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first?.traitCollection.userInterfaceStyle
+        return style == .dark ? .dark : .light
         #else
         return .light
         #endif

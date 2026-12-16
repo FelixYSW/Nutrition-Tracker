@@ -407,17 +407,23 @@ struct AddMealView: View {
         guard canSave else { return }
         let keepCorrections = context.loadAppSettings().storeCorrectionsForTraining
         let encoder = JSONEncoder()
+        var insertedEntries: [FoodEntry] = []
+        var insertedCorrections: [CorrectionRecord] = []
         for var draft in meal {
             draft.consumedAt = mealTime
-            context.insert(draft.makeEntry())
+            let entry = draft.makeEntry()
+            context.insert(entry)
+            insertedEntries.append(entry)
             // Pair what the models predicted with what the user confirmed, if
             // they opted in. Stays on-device (spec section 24).
             if keepCorrections,
                let predictionJSON = draft.predictionJSON,
                let correctionJSON = try? encoder.encode(draft) {
-                context.insert(CorrectionRecord(predictionJSON: predictionJSON,
-                                                correctionJSON: correctionJSON,
-                                                photoPath: draft.photoPath))
+                let record = CorrectionRecord(predictionJSON: predictionJSON,
+                                              correctionJSON: correctionJSON,
+                                              photoPath: draft.photoPath)
+                context.insert(record)
+                insertedCorrections.append(record)
             }
         }
         let loggedFor = mealTime
@@ -431,6 +437,8 @@ struct AddMealView: View {
             router.todayPickedDay = LocalDay.isToday(loggedFor) ? nil : LocalDay.start(of: loggedFor)
             router.selectedTab = .dashboard
         } catch {
+            for entry in insertedEntries { context.delete(entry) }
+            for record in insertedCorrections { context.delete(record) }
             Haptics.error()
             saveError = error.localizedDescription
         }

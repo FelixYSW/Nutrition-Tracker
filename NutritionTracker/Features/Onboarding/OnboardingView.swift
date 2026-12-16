@@ -12,7 +12,7 @@ struct OnboardingView: View {
     @State private var step: Step = .welcome
     @State private var input = OnboardingInput()
     @State private var editableRanges = NutritionTargetRanges.zero
-    @State private var hasPreparedRanges = false
+    @State private var preparedSignature: OnboardingInput.RangeSignature?
 
     enum Step: Int, CaseIterable, Comparable {
         case welcome, basics, body, goal, activity, training, review
@@ -359,10 +359,19 @@ struct OnboardingView: View {
         }
         withAnimation(.snappy) { step = next }
 
-        // Calculate once on arrival at review, then leave the user's edits alone.
-        if next == .review, !hasPreparedRanges {
-            editableRanges = input.calculate().ranges
-            hasPreparedRanges = true
+        // Recalculate on first arrival at review and whenever inputs changed
+        // after going back, while keeping any bound the user edited by hand.
+        if next == .review {
+            let signature = input.rangeSignature
+            if preparedSignature != signature {
+                let fresh = input.calculate().ranges
+                if preparedSignature == nil {
+                    editableRanges = fresh
+                } else {
+                    editableRanges = NutritionTarget(ranges: editableRanges).merging(recalculated: fresh)
+                }
+                preparedSignature = signature
+            }
         }
     }
 
@@ -379,6 +388,9 @@ struct OnboardingView: View {
         let target = NutritionTarget(ranges: editableRanges)
         target.maintenanceCalories = NutritionTargetCalculator.calculate(profile: profile).tdee
         context.insert(target)
+
+        // Seed the weight graph with the starting weigh-in right away.
+        context.recordWeight(profile.weightKg)
 
         let settings = context.loadAppSettings()
         settings.hasCompletedOnboarding = true
@@ -399,6 +411,16 @@ struct OnboardingView: View {
 /// Mutable onboarding answers, kept out of the view so the calculation is
 /// testable without SwiftUI.
 struct OnboardingInput {
+    struct RangeSignature: Equatable {
+        let dateOfBirth: Date
+        let sex: BiologicalSex
+        let heightCm: Double
+        let weightKg: Double
+        let targetWeightKg: Double?
+        let goal: FitnessGoal
+        let activity: ActivityLevel
+    }
+
     var dateOfBirth: Date = {
         Calendar.autoupdatingCurrent.date(byAdding: .year, value: -25, to: .now) ?? .now
     }()
@@ -408,6 +430,13 @@ struct OnboardingInput {
     var hasTargetWeight = false
     var targetWeightKg: Double = 0
     var hasBodyFat = false
+
+    var rangeSignature: RangeSignature {
+        RangeSignature(dateOfBirth: dateOfBirth, sex: sex, heightCm: heightCm,
+                       weightKg: weightKg,
+                       targetWeightKg: hasTargetWeight ? targetWeightKg : nil,
+                       goal: goal, activity: activity)
+    }
     var bodyFatPercent: Double = 0
     var goal: FitnessGoal = .maintain
     var activity: ActivityLevel = .moderate

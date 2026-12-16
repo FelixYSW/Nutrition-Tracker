@@ -163,18 +163,20 @@ extension ModelContext {
         let day = LocalDay.interval(containing: date, calendar: calendar)
         let start = day.start
         let end = day.end
-        let descriptor = FetchDescriptor<FoodEntry>(
+        var descriptor = FetchDescriptor<FoodEntry>(
             predicate: #Predicate { $0.consumedAt >= start && $0.consumedAt < end },
             sortBy: [SortDescriptor(\.consumedAt, order: .reverse)]
         )
+        descriptor.relationshipKeyPathsForPrefetching = [\.ingredients]
         return (try? fetch(descriptor)) ?? []
     }
 
     func fetchEntries(from start: Date, to end: Date) -> [FoodEntry] {
-        let descriptor = FetchDescriptor<FoodEntry>(
+        var descriptor = FetchDescriptor<FoodEntry>(
             predicate: #Predicate { $0.consumedAt >= start && $0.consumedAt < end },
             sortBy: [SortDescriptor(\.consumedAt, order: .forward)]
         )
+        descriptor.relationshipKeyPathsForPrefetching = [\.ingredients]
         return (try? fetch(descriptor)) ?? []
     }
 

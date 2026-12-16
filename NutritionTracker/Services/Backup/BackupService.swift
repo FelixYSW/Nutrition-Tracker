@@ -166,8 +166,10 @@ struct BackupService {
         let profile = context.loadUserProfile()
         let target = context.loadNutritionTarget()
 
-        let entries = (try? context.fetch(FetchDescriptor<FoodEntry>(
-            sortBy: [SortDescriptor(\.consumedAt, order: .forward)]))) ?? []
+        var entryDescriptor = FetchDescriptor<FoodEntry>(
+            sortBy: [SortDescriptor(\.consumedAt, order: .forward)])
+        entryDescriptor.relationshipKeyPathsForPrefetching = [\.ingredients]
+        let entries = (try? context.fetch(entryDescriptor)) ?? []
         let cache = (try? context.fetch(FetchDescriptor<BarcodeProductCache>())) ?? []
 
         return BackupFile(
@@ -239,12 +241,23 @@ struct BackupService {
     /// Writes the backup to a temporary file for the share sheet / document picker.
     func exportToTemporaryFile() throws -> URL {
         let data = try exportData()
+        let tempDir = FileManager.default.temporaryDirectory
+        // Remove earlier temporary exports so stale copies don't linger in tmp.
+        if let existing = try? FileManager.default.contentsOfDirectory(
+            at: tempDir, includingPropertiesForKeys: nil) {
+            for file in existing where file.lastPathComponent.hasPrefix("NutritionTracker-backup-")
+                && file.pathExtension == "json" {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = "yyyy-MM-dd-HHmm"
         let name = "NutritionTracker-backup-\(formatter.string(from: .now)).json"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        let url = tempDir.appendingPathComponent(name)
         do {
-            try data.write(to: url, options: .atomic)
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
         } catch {
             throw BackupError.writeFailed(detail: error.localizedDescription)
         }
@@ -388,14 +401,17 @@ struct BackupService {
                 existing.strengthSessionsPerWeek = dto.strengthSessionsPerWeek
                 existing.cardioSessionsPerWeek = dto.cardioSessionsPerWeek
                 existing.bodyFatPercent = dto.bodyFatPercent
+                existing.markTargetsCalculated()
             } else {
-                context.insert(UserProfile(
+                let created = UserProfile(
                     dateOfBirth: dto.dateOfBirth, sex: sex,
                     heightCm: dto.heightCm, weightKg: dto.weightKg,
                     targetWeightKg: dto.targetWeightKg, goal: goal, activity: activity,
                     strengthSessionsPerWeek: dto.strengthSessionsPerWeek,
                     cardioSessionsPerWeek: dto.cardioSessionsPerWeek,
-                    bodyFatPercent: dto.bodyFatPercent))
+                    bodyFatPercent: dto.bodyFatPercent)
+                created.markTargetsCalculated()
+                context.insert(created)
             }
             summary.replacedProfile = true
         }
@@ -436,6 +452,12 @@ struct BackupService {
                 restored.position = index
                 return restored
             }
+            let safePhotoPath: String? = dto.photoPath.flatMap { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                let name = (trimmed as NSString).lastPathComponent
+                return (name.isEmpty || name == "." || name == ".." || name == "/") ? nil : name
+            }
             let entry = FoodEntry(id: dto.id, name: dto.name, consumedAt: dto.consumedAt,
                                   quantity: dto.quantity, servingSize: dto.servingSize,
                                   unit: unit, nutritionPerServing: dto.nutritionPerServing,
@@ -443,7 +465,9 @@ struct BackupService {
                                   // Photos are not inside the JSON, so a restored
                                   // entry keeps its reference but the image may
                                   // legitimately be gone.
-                                  photoPath: dto.photoPath, barcode: dto.barcode)
+                                  photoPath: safePhotoPath, barcode: dto.barcode)
+            entry.createdAt = dto.createdAt
+            entry.updatedAt = dto.updatedAt
             context.insert(entry)
             summary.entriesImported += 1
         }
@@ -463,10 +487,14 @@ struct BackupService {
         }
 
         // Weight history. Merging keeps the weigh-in already on a day.
+        let calendar = LocalDay.calendar()
+        var existingWeightDays: Set<Date> = strategy == .merge
+            ? Set(context.fetchWeightEntries().map { calendar.startOfDay(for: $0.date) })
+            : []
         for dto in file.weightEntries ?? [] where dto.weightKg > 0 {
-            if strategy == .merge, !context.fetchWeightEntries().filter({
-                LocalDay.calendar().isDate($0.date, inSameDayAs: dto.date)
-            }).isEmpty { continue }
+            let day = calendar.startOfDay(for: dto.date)
+            if strategy == .merge, existingWeightDays.contains(day) { continue }
+            existingWeightDays.insert(day)
             context.insert(WeightEntry(id: dto.id, date: dto.date, weightKg: dto.weightKg))
         }
 

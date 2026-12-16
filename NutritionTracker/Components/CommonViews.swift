@@ -150,6 +150,7 @@ struct NumericEntryField: View {
                     .monospacedDigit()
                     .focused($isFocused)
                     .onChange(of: text) { _, newValue in
+                        guard isFocused else { return }
                         value = Self.parse(newValue)
                     }
                 if let unitLabel {
@@ -174,14 +175,50 @@ struct NumericEntryField: View {
     }
 
     private func syncText() {
-        text = value == 0 ? "" : AppFormatters.amount(value)
+        guard value != 0 else {
+            text = ""
+            return
+        }
+        if allowsDecimal {
+            text = AppFormatters.editableDecimal(value)
+        } else {
+            text = AppFormatters.amount(value)
+        }
     }
 
     static func parse(_ string: String) -> Double {
-        let cleaned = string
-            .replacingOccurrences(of: ",", with: ".")
-            .filter { $0.isNumber || $0 == "." }
-        guard let parsed = Double(cleaned), parsed.isFinite, parsed >= 0 else { return 0 }
+        let filtered = string.filter { $0.isNumber || $0 == "." || $0 == "," }
+        guard !filtered.isEmpty else { return 0 }
+
+        let normalized: String
+        let hasDot = filtered.contains(".")
+        let hasComma = filtered.contains(",")
+        if hasDot && hasComma {
+            // Whichever separator appears last is the decimal separator; the
+            // earlier one is a thousands grouping separator (e.g. "1,200.5" or "1.200,5").
+            let lastDot = filtered.lastIndex(of: ".")!
+            let lastComma = filtered.lastIndex(of: ",")!
+            if lastComma > lastDot {
+                normalized = filtered
+                    .replacingOccurrences(of: ".", with: "")
+                    .replacingOccurrences(of: ",", with: ".")
+            } else {
+                normalized = filtered.replacingOccurrences(of: ",", with: "")
+            }
+        } else if hasComma {
+            let parts = filtered.split(separator: ",", omittingEmptySubsequences: false)
+            // Treat commas as thousands grouping separators when there are
+            // multiple groups or a single "1,200" style 3-digit trailing group.
+            let isGrouping = parts.count > 2
+                || (parts.count == 2 && parts[1].count == 3 && !parts[0].isEmpty && parts[0].count <= 3)
+            normalized = isGrouping
+                ? filtered.replacingOccurrences(of: ",", with: "")
+                : filtered.replacingOccurrences(of: ",", with: ".")
+        } else {
+            normalized = filtered
+        }
+
+        guard let parsed = Double(normalized), parsed.isFinite, parsed >= 0 else { return 0 }
         return parsed
     }
 }
@@ -352,8 +389,13 @@ struct TapToDismissKeyboard: UIViewRepresentable {
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            guard let window, window !== installedWindow else { return }
-            if let recogniser { installedWindow?.removeGestureRecognizer(recogniser) }
+            guard window !== installedWindow else { return }
+            if let recogniser {
+                installedWindow?.removeGestureRecognizer(recogniser)
+                self.recogniser = nil
+            }
+            installedWindow = window
+            guard let window else { return }
 
             let tap = UITapGestureRecognizer(target: self, action: #selector(closeKeyboard))
             tap.cancelsTouchesInView = false
@@ -363,7 +405,6 @@ struct TapToDismissKeyboard: UIViewRepresentable {
             tap.delegate = self
             window.addGestureRecognizer(tap)
             recogniser = tap
-            installedWindow = window
         }
 
         @objc private func closeKeyboard() {

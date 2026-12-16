@@ -47,6 +47,7 @@ final class CurrentLocationProvider: NSObject, CLLocationManagerDelegate, Curren
         return manager
     }()
     private var continuation: CheckedContinuation<(Double, Double), Error>?
+    private var timeoutTask: Task<Void, Never>?
 
     /// Gives up after this long rather than leaving the chat on "Thinking…".
     static let timeout: UInt64 = 10_000_000_000
@@ -68,24 +69,38 @@ final class CurrentLocationProvider: NSObject, CLLocationManagerDelegate, Curren
         default: break
         }
         // Only one lookup at a time; a newer request replaces an older one.
-        continuation?.resume(throwing: CurrentLocationError.unavailable)
-        continuation = nil
+        finish(.failure(CurrentLocationError.unavailable))
 
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: Self.timeout)
-            self?.finish(.failure(CurrentLocationError.unavailable))
-        }
-        return try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            if manager.authorizationStatus == .notDetermined {
-                manager.requestWhenInUseAuthorization()   // the location follows on approval
-            } else {
-                manager.requestLocation()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                if manager.authorizationStatus == .notDetermined {
+                    // Wait for the permission prompt before starting the fix timer.
+                    manager.requestWhenInUseAuthorization()
+                } else {
+                    startLocationRequest()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finish(.failure(CancellationError()))
             }
         }
     }
 
+    private func startLocationRequest() {
+        timeoutTask?.cancel()
+        timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.timeout)
+            guard !Task.isCancelled else { return }
+            self?.finish(.failure(CurrentLocationError.unavailable))
+        }
+        manager.requestLocation()
+    }
+
     private func finish(_ result: Result<(Double, Double), Error>) {
+        timeoutTask?.cancel()
+        timeoutTask = nil
         guard let continuation else { return }
         self.continuation = nil
         continuation.resume(with: result)
@@ -94,7 +109,7 @@ final class CurrentLocationProvider: NSObject, CLLocationManagerDelegate, Curren
     private func authorizationChanged(_ status: CLAuthorizationStatus) {
         guard continuation != nil else { return }
         switch status {
-        case .authorizedWhenInUse, .authorizedAlways: manager.requestLocation()
+        case .authorizedWhenInUse, .authorizedAlways: startLocationRequest()
         case .denied, .restricted: finish(.failure(CurrentLocationError.denied))
         default: break
         }

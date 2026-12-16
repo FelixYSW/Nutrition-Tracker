@@ -2,7 +2,7 @@ import Foundation
 
 /// One saved assistant conversation: what the user saw, plus the model-facing
 /// history needed to carry on from where it left off.
-struct SavedConversation: Codable, Identifiable, Equatable {
+struct SavedConversation: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
     var title: String
     let createdAt: Date
@@ -131,29 +131,59 @@ final class ChatHistoryStore: @unchecked Sendable {
     /// Every saved chat, most recently updated first. Unreadable files (e.g.
     /// from a future version) are skipped rather than failing the list.
     func all() -> [SavedConversation] {
-        queue.sync {
-            guard let directory,
-                  let files = try? FileManager.default.contentsOfDirectory(
-                    at: directory, includingPropertiesForKeys: nil) else { return [] }
-            return files
-                .filter { $0.pathExtension == "json" }
-                .compactMap { url in
-                    guard let data = try? Data(contentsOf: url) else { return nil }
-                    return try? Self.decoder.decode(SavedConversation.self, from: data)
-                }
-                .sorted { $0.updatedAt > $1.updatedAt }
+        queue.sync { readAllLocked() }
+    }
+
+    /// Loads saved chats off the caller's actor so opening Past Chats never
+    /// blocks the main thread.
+    func allAsync() async -> [SavedConversation] {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: self.readAllLocked())
+            }
         }
+    }
+
+    private func readAllLocked() -> [SavedConversation] {
+        guard let directory,
+              let files = try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil) else { return [] }
+        return files
+            .filter { $0.pathExtension == "json" }
+            .compactMap { url in
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                return try? Self.decoder.decode(SavedConversation.self, from: data)
+            }
+            .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     // MARK: Writing
 
     func save(_ conversation: SavedConversation) {
         queue.sync {
-            guard let url = fileURL(for: conversation.id),
-                  let data = try? Self.encoder.encode(conversation) else { return }
-            try? data.write(to: url, options: [.atomic, .completeFileProtection])
+            writeLocked(conversation)
+            trimLocked()
         }
-        trim()
+    }
+
+    /// Queues a write on the serial store queue without blocking `@MainActor`.
+    /// Because `all()` and `allAsync()` use the same serial queue, any later
+    /// read is guaranteed to observe this write.
+    func saveAsync(_ conversation: SavedConversation) {
+        queue.async {
+            self.writeLocked(conversation)
+            self.trimLocked()
+        }
+    }
+
+    private func writeLocked(_ conversation: SavedConversation) {
+        guard let url = fileURL(for: conversation.id),
+              let data = try? Self.encoder.encode(conversation) else { return }
+        try? data.write(to: url, options: [.atomic, .completeFileProtection])
+        // Stamp the file's modification time to `updatedAt` so trimming can
+        // evict the oldest chats by file metadata without decoding every JSON.
+        try? FileManager.default.setAttributes(
+            [.modificationDate: conversation.updatedAt], ofItemAtPath: url.path)
     }
 
     func delete(id: UUID) {
@@ -172,11 +202,23 @@ final class ChatHistoryStore: @unchecked Sendable {
         }
     }
 
-    private func trim() {
-        let conversations = all()
-        guard conversations.count > Self.maximumConversations else { return }
-        for old in conversations.dropFirst(Self.maximumConversations) {
-            delete(id: old.id)
+    private func trimLocked() {
+        guard let directory,
+              let files = try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
+        else { return }
+        let jsonFiles = files.filter { $0.pathExtension == "json" }
+        guard jsonFiles.count > Self.maximumConversations else { return }
+
+        let sorted = jsonFiles.sorted { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey])
+                .contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey])
+                .contentModificationDate) ?? .distantPast
+            return lDate > rDate
+        }
+        for old in sorted.dropFirst(Self.maximumConversations) {
+            try? FileManager.default.removeItem(at: old)
         }
     }
 }

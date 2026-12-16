@@ -2,12 +2,16 @@ import SwiftUI
 import SwiftData
 import PhotosUI
 import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Assistant chat, one of the five destinations in the floating tab bar
 /// (spec section 29A).
 struct AssistantView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(AppRouter.self) private var router
     /// The message box, so a suggestion like "Log my lunch" can open the
     /// keyboard with the sentence started.
@@ -22,6 +26,8 @@ struct AssistantView: View {
     @State private var cameraProblem: String?
     @State private var attachmentProblem: String?
     @State private var isShowingHistory = false
+    @State private var copiedMessageID: UUID?
+    @State private var copyFeedbackTask: Task<Void, Never>?
     // Chat scrolling: whether the end of the chat is on screen, and whether
     // new content should keep it there (off once the user scrolls away).
     @State private var isAtBottom = true
@@ -80,7 +86,11 @@ struct AssistantView: View {
             if viewModel == nil {
                 viewModel = AssistantViewModel.make(context: context)
             }
+            viewModel?.reduceMotion = reduceMotion
             handleRequest()
+        }
+        .onChange(of: reduceMotion) { _, newValue in
+            viewModel?.reduceMotion = newValue
         }
         .onChange(of: router.assistantRequest) { _, _ in handleRequest() }
         // Leaving the app mid-chat still keeps it in history.
@@ -106,15 +116,17 @@ struct AssistantView: View {
     /// Title and chat buttons, pinned above the conversation.
     private func header(viewModel: AssistantViewModel) -> some View {
         PageHeader(title: "Assistant") {
-            HStack(spacing: 10) {
-                GlassIconButton(systemImage: "clock.arrow.circlepath", label: "Past chats") {
-                    isShowingHistory = true
+            AppGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    GlassIconButton(systemImage: "clock.arrow.circlepath", label: "Past chats") {
+                        isShowingHistory = true
+                    }
+                    GlassIconButton(systemImage: "square.and.pencil", label: "New chat") {
+                        withAnimation(.snappy) { viewModel.startNewConversation() }
+                    }
+                    .disabled(viewModel.messages.isEmpty)
+                    .opacity(viewModel.messages.isEmpty ? 0.35 : 1)
                 }
-                GlassIconButton(systemImage: "square.and.pencil", label: "New chat") {
-                    withAnimation(.snappy) { viewModel.startNewConversation() }
-                }
-                .disabled(viewModel.messages.isEmpty)
-                .opacity(viewModel.messages.isEmpty ? 0.35 : 1)
             }
         }
         .padding(.horizontal, AppTheme.cardPadding + 4)
@@ -333,6 +345,14 @@ struct AssistantView: View {
                             style: .continuous))
                         .foregroundStyle(AppTheme.onAccent)
                         .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .contextMenu {
+                            Button("Copy", systemImage: "doc.on.doc") {
+                                copyMessage(text, id: message.id)
+                            }
+                        }
+
+                    copyButton(text: text, id: message.id)
                 }
             }
             .padding(.leading, 40)
@@ -350,22 +370,33 @@ struct AssistantView: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
 
         case .assistant(let text):
-            MarkdownText(viewModel.displayedText(text, for: message.id))
-                .font(.body)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(AppTheme.cardBackground, in: UnevenRoundedRectangle(
-                    topLeadingRadius: 22, bottomLeadingRadius: 6,
-                    bottomTrailingRadius: 22, topTrailingRadius: 22,
-                    style: .continuous))
-                .overlay(UnevenRoundedRectangle(
-                    topLeadingRadius: 22, bottomLeadingRadius: 6,
-                    bottomTrailingRadius: 22, topTrailingRadius: 22,
-                    style: .continuous)
-                    .stroke(AppTheme.cardBorder, lineWidth: 1))
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 4) {
+                MarkdownText(viewModel.displayedText(text, for: message.id))
+                    .font(.body)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AppTheme.cardBackground, in: UnevenRoundedRectangle(
+                        topLeadingRadius: 22, bottomLeadingRadius: 6,
+                        bottomTrailingRadius: 22, topTrailingRadius: 22,
+                        style: .continuous))
+                    .overlay(UnevenRoundedRectangle(
+                        topLeadingRadius: 22, bottomLeadingRadius: 6,
+                        bottomTrailingRadius: 22, topTrailingRadius: 22,
+                        style: .continuous)
+                        .stroke(AppTheme.cardBorder, lineWidth: 1))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .contextMenu {
+                        Button("Copy", systemImage: "doc.on.doc") {
+                            copyMessage(text, id: message.id)
+                        }
+                    }
+
+                if viewModel.revealingMessageID != message.id {
+                    copyButton(text: text, id: message.id)
+                }
+            }
 
         case .proposal(let write):
             // Only render as actionable while it is still the pending one.
@@ -379,7 +410,7 @@ struct AssistantView: View {
         case .proposalResolved(let summary, let confirmed):
             HStack(spacing: 6) {
                 Image(systemName: confirmed ? "checkmark.circle.fill" : "xmark.circle")
-                    .foregroundStyle(confirmed ? .green : .secondary)
+                    .foregroundStyle(confirmed ? AppTheme.within : .secondary)
                     .accessibilityHidden(true)
                 Text(summary)
                     .font(.footnote)
@@ -412,10 +443,42 @@ struct AssistantView: View {
         }
     }
 
+    private func copyButton(text: String, id: UUID) -> some View {
+        let isCopied = copiedMessageID == id
+        return Button {
+            copyMessage(text, id: id)
+        } label: {
+            Label(isCopied ? "Copied" : "Copy",
+                  systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(isCopied ? AppTheme.within : .secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isCopied ? "Copied message" : "Copy message")
+    }
+
+    private func copyMessage(_ text: String, id: UUID) {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
+        Haptics.selection()
+        copiedMessageID = id
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            guard !Task.isCancelled else { return }
+            if copiedMessageID == id { copiedMessageID = nil }
+        }
+    }
+
     /// One rounded box holding the attached photos and the text, with attach
     /// on the left and send on the right - the layout Claude and ChatGPT use.
     private func composer(viewModel: AssistantViewModel) -> some View {
-        VStack(spacing: 8) {
+        @Bindable var bindable = viewModel
+        return VStack(spacing: 8) {
             if !viewModel.pendingWrites.isEmpty {
                 HStack(spacing: 8) {
                     Text(viewModel.pendingWrites.count > 1
@@ -474,8 +537,7 @@ struct AssistantView: View {
                     }
 
                     TextField(placeholder(for: viewModel),
-                              text: Binding(get: { viewModel.composerText },
-                                            set: { viewModel.composerText = $0 }),
+                              text: $bindable.composerText,
                               axis: .vertical)
                         .lineLimit(1...5)
                         .focused($isComposerFocused)
@@ -558,7 +620,22 @@ struct AssistantView: View {
                             if let name = attachment.fileName {
                                 FileChip(name: name, isLoading: attachment.data == nil)
                             } else if let data = attachment.data {
-                                AttachmentImage(data: data)
+                                ZStack(alignment: .bottom) {
+                                    AttachmentImage(data: data)
+                                    if let capturedAt = attachment.capturedAt {
+                                        Text(Self.photoTimestampBadge(capturedAt))
+                                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 2)
+                                            .frame(maxWidth: .infinity)
+                                            .background(Color.black.opacity(0.62))
+                                            .accessibilityLabel("Taken \(ChatHistoryView.lastMessageLabel(capturedAt))")
+                                    }
+                                }
                             } else {
                                 ZStack {
                                     AppTheme.subtleFill
@@ -602,6 +679,15 @@ struct AssistantView: View {
         .animation(.snappy, value: viewModel.attachments)
     }
 
+    /// Short caption on a thumbnail: "12:45 PM" for today, "14 Dec" for earlier days.
+    private static func photoTimestampBadge(_ date: Date, now: Date = .now,
+                                            calendar: Calendar = .autoupdatingCurrent) -> String {
+        if calendar.isDate(date, inSameDayAs: now) {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        return AppFormatters.shortDay.string(from: date)
+    }
+
     private func placeholder(for viewModel: AssistantViewModel) -> String {
         let attachments = viewModel.attachments
         if attachments.isEmpty { return "Ask anything about your nutrition" }
@@ -617,6 +703,10 @@ struct AssistantView: View {
     #if canImport(UIKit)
     /// Opens the camera, or explains why it can't (spec section 34).
     private func openCamera() {
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            cameraProblem = "This device doesn't have a camera available. You can pick a photo from your library instead."
+            return
+        }
         if let explanation = CameraPermission.current().explanation {
             cameraProblem = explanation
         } else {
@@ -626,9 +716,10 @@ struct AssistantView: View {
 
     private func attach(_ image: UIImage, to viewModel: AssistantViewModel) {
         guard let id = viewModel.beginAttachment() else { return }
+        let capturedAt = Date.now
         Task {
             let data = await Self.downsized(image)
-            viewModel.finishAttachment(id: id, data: data)
+            viewModel.finishAttachment(id: id, data: data, capturedAt: capturedAt)
         }
     }
 
@@ -637,6 +728,16 @@ struct AssistantView: View {
     private static func downsized(_ image: UIImage) async -> Data? {
         await Task.detached(priority: .userInitiated) {
             ImagePreparer.assistantJPEG(from: image)
+        }.value
+    }
+
+    /// Extracts EXIF capture time from raw library bytes before single-pass
+    /// ImageIO downsampling strips metadata.
+    private static func preparedPhoto(from data: Data) async -> (data: Data?, capturedAt: Date?) {
+        await Task.detached(priority: .userInitiated) {
+            let capturedAt = ImageMetadata.captureDate(from: data)
+            let resized = ImagePreparer.assistantJPEG(from: data)
+            return (resized, capturedAt)
         }.value
     }
     #else
@@ -675,16 +776,18 @@ struct AssistantView: View {
         guard let id = viewModel.beginAttachment() else { return }
         Task {
             var result: Data?
+            var capturedAt: Date?
             if let data = try? await item.loadTransferable(type: Data.self) {
                 #if canImport(UIKit)
-                if let image = UIImage(data: data) {
-                    result = await Self.downsized(image)
-                }
+                let prepared = await Self.preparedPhoto(from: data)
+                result = prepared.data
+                capturedAt = prepared.capturedAt
                 #else
+                capturedAt = ImageMetadata.captureDate(from: data)
                 result = data
                 #endif
             }
-            viewModel.finishAttachment(id: id, data: result)
+            viewModel.finishAttachment(id: id, data: result, capturedAt: capturedAt)
         }
     }
 }
@@ -877,7 +980,7 @@ struct AssistantConfirmationCard: View {
                         GridRow(alignment: .firstTextBaseline) {
                             Text(item.name)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                            Text("\(AppFormatters.amount(item.quantity)) g")
+                            Text("\(AppFormatters.quantity(item.quantity, unit: item.unit)) \(item.unit.shortLabel)")
                                 .gridColumnAlignment(.trailing)
                             Text("\(AppFormatters.amount(item.total.calories)) kcal")
                                 .gridColumnAlignment(.trailing)
@@ -903,7 +1006,10 @@ struct AssistantConfirmationCard: View {
                     }
                 }
             }
-            Text(!draft.ingredients.isEmpty && draft.ingredients.allSatisfy(\.provenance.isDeclared)
+            let isDeclared = draft.ingredients.isEmpty
+                ? (draft.provenance?.isDeclared == true)
+                : draft.ingredients.allSatisfy(\.provenance.isDeclared)
+            Text(isDeclared
                  ? "Figures from the label. You can edit this entry afterwards."
                  : "Figures are estimates. You can edit this entry afterwards.")
                 .font(.caption2)
@@ -923,18 +1029,35 @@ struct AssistantConfirmationCard: View {
 
 // MARK: - Photo attachments
 
-/// A photo from the chat, filling its frame.
+/// A photo from the chat, filling its frame. Decodes once off the main thread
+/// so scrolling or word-by-word reply reveal does not re-decode JPEG bytes on
+/// every view update.
 struct AttachmentImage: View {
     let data: Data
 
+    #if canImport(UIKit)
+    @State private var decoded: UIImage?
+    #endif
+
     var body: some View {
         #if canImport(UIKit)
-        if let image = UIImage(data: data) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-        } else {
-            placeholder
+        Group {
+            if let decoded {
+                Image(uiImage: decoded)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                placeholder
+            }
+        }
+        .task(id: data) {
+            let bytes = data
+            let image = await Task.detached(priority: .userInitiated) {
+                ImagePreparer.downsampledImage(from: bytes, maxPixelSize: 600) ?? UIImage(data: bytes)
+            }.value
+            if !Task.isCancelled {
+                decoded = image
+            }
         }
         #else
         placeholder

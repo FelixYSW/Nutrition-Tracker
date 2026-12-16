@@ -749,7 +749,7 @@ final class AssistantToolExecutor {
             guard let entry = context.fetchEntry(id: entryID) else {
                 throw AssistantToolError.entryNotFound(id: entryID.uuidString)
             }
-            draft.apply(to: entry)
+            draft.apply(to: entry, in: context)
             try context.save()
             return try encode(["status": "updated",
                                "id": entry.id.uuidString,
