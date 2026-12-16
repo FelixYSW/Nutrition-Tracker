@@ -535,19 +535,19 @@ struct ProfileEditorView: View {
                                    in: dobRange, displayedComponents: .date)
                         SliderEntryRow(title: "Height", value: $profile.heightCm,
                                        range: 120...220, step: 1, unitLabel: "cm")
-                        SliderEntryRow(title: "Weight", value: $profile.weightKg,
-                                       range: 30...200, step: 0.5, unitLabel: "kg",
-                                       fractionDigits: 1)
+                        WeightPickerRow(title: "Weight", value: $profile.weightKg,
+                                        range: 30...200, unitLabel: "kg",
+                                        startsExpanded: false)
                         Toggle("I have a target weight", isOn: Binding(
                             get: { profile.targetWeightKg != nil },
                             set: { profile.targetWeightKg = $0 ? profile.weightKg : nil }))
                             .tint(AppTheme.nativeSwitch)
                         if profile.targetWeightKg != nil {
-                            SliderEntryRow(title: "Target weight", value: Binding(
+                            WeightPickerRow(title: "Target weight", value: Binding(
                                 get: { profile.targetWeightKg ?? profile.weightKg },
                                 set: { profile.targetWeightKg = $0 }),
-                                           range: 30...200, step: 0.5, unitLabel: "kg",
-                                           fractionDigits: 1)
+                                            range: 30...200, unitLabel: "kg",
+                                            startsExpanded: false)
                         }
                         Toggle("Body fat %", isOn: Binding(
                             get: { profile.bodyFatPercent != nil },

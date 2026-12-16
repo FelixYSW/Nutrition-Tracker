@@ -48,7 +48,8 @@ struct AssistantView: View {
             .toolbar(.hidden, for: .navigationBar)
             .keyboardDismissControls()
             .fullScreenCover(item: $viewingPhoto) { photo in
-                PhotoViewer(images: photo.images, startIndex: photo.index)
+                PhotoViewer(images: photo.images, startIndex: photo.index,
+                            onDismiss: closePhotoViewer)
             }
             .alert("Camera unavailable", isPresented: Binding(
                 get: { cameraProblem != nil },
@@ -196,8 +197,10 @@ struct AssistantView: View {
                 } label: {
                     Image(systemName: "arrow.down")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AppTheme.ink)
                         .frame(width: 38, height: 38)
                         .appGlass(in: Circle(), interactive: true)
+                        .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 }
@@ -331,7 +334,7 @@ struct AssistantView: View {
             VStack(alignment: .trailing, spacing: 6) {
                 if !images.isEmpty {
                     SentPhotos(images: images) { index in
-                        viewingPhoto = ViewedPhoto(images: images, index: index)
+                        openPhotoViewer(images: images, index: index)
                     }
                 }
                 if !text.isEmpty {
@@ -608,7 +611,23 @@ struct AssistantView: View {
         let loaded = viewModel.attachments.filter { $0.data != nil && $0.fileName == nil }
         guard let index = loaded.firstIndex(where: { $0.id == attachment.id }) else { return }
         KeyboardDismissal.keepOpen()
-        viewingPhoto = ViewedPhoto(images: loaded.compactMap(\.data), index: index)
+        openPhotoViewer(images: loaded.compactMap(\.data), index: index)
+    }
+
+    private func openPhotoViewer(images: [Data], index: Int) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            viewingPhoto = ViewedPhoto(images: images, index: index)
+        }
+    }
+
+    private func closePhotoViewer() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            viewingPhoto = nil
+        }
     }
 
     private func attachmentStrip(viewModel: AssistantViewModel) -> some View {
@@ -1108,35 +1127,79 @@ struct FileChip: View {
     }
 }
 
-/// Photos in a sent message: one shown large, several as a two-column grid of
-/// squares, right-aligned like the rest of the user's message.
+/// Photos in a sent message: one shown large, several as a balanced right-aligned
+/// collage of rows of 2 and 3 so there are no awkward single-tile gaps above the
+/// user's message bubble.
 struct SentPhotos: View {
     let images: [Data]
     let onOpen: (Int) -> Void
 
+    private static let collageWidth: CGFloat = 264
+    private static let gutter: CGFloat = 3
+
+    /// Partitions `count` photos into balanced rows of 2 and 3 with no orphan
+    /// single-photo row (e.g. 5 -> [2, 3], 7 -> [2, 2, 3], 9 -> [3, 3, 3]).
+    nonisolated static func rowSizes(for count: Int) -> [Int] {
+        guard count > 1 else { return count == 1 ? [1] : [] }
+        switch count % 3 {
+        case 0:
+            return Array(repeating: 3, count: count / 3)
+        case 2:
+            return [2] + Array(repeating: 3, count: (count - 2) / 3)
+        default:
+            return [2, 2] + Array(repeating: 3, count: (count - 4) / 3)
+        }
+    }
+
+    private var rowRanges: [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        var start = 0
+        for size in Self.rowSizes(for: images.count) {
+            let end = min(start + size, images.count)
+            ranges.append(start..<end)
+            start = end
+        }
+        return ranges
+    }
+
     var body: some View {
         if images.count == 1, let only = images.first {
             Button { onOpen(0) } label: {
-                AttachmentImage(data: only)
-                    .frame(maxWidth: 220, maxHeight: 280)
+                Color.clear
+                    .frame(width: 220, height: 220)
+                    .overlay { AttachmentImage(data: only) }
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Attached photo. Opens full screen.")
         } else {
-            let columns = [GridItem(.fixed(108), spacing: 6), GridItem(.fixed(108), spacing: 6)]
-            LazyVGrid(columns: columns, alignment: .trailing, spacing: 6) {
-                ForEach(images.indices, id: \.self) { index in
-                    Button { onOpen(index) } label: {
-                        AttachmentImage(data: images[index])
-                            .frame(width: 108, height: 108)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            let rows = rowRanges
+            VStack(spacing: Self.gutter) {
+                ForEach(rows.indices, id: \.self) { rowIndex in
+                    let range = rows[rowIndex]
+                    let rowHeight: CGFloat = range.count == 2
+                        ? (rows.count == 1 ? 130 : 112)
+                        : 86
+                    HStack(spacing: Self.gutter) {
+                        ForEach(range, id: \.self) { index in
+                            Button { onOpen(index) } label: {
+                                Color.clear
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: rowHeight)
+                                    .overlay { AttachmentImage(data: images[index]) }
+                                    .clipped()
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Photo \(index + 1) of \(images.count). Opens full screen.")
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Photo \(index + 1) of \(images.count). Opens full screen.")
                 }
             }
-            .fixedSize()
+            .frame(width: Self.collageWidth)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
     }
 }
@@ -1149,56 +1212,128 @@ struct ViewedPhoto: Identifiable {
 }
 
 /// Full-screen view of photos: swipe between them, pinch or double-tap to
-/// zoom. The chat is only just visible behind a dark shade. Closes with the
-/// x button or by dragging the photo down; tapping the shade does nothing.
+/// zoom. The dark backdrop stays edge-to-edge and fades smoothly to zero
+/// during drag and dismissal so no overlay edge ever slides across the screen.
 struct PhotoViewer: View {
     let images: [Data]
     let startIndex: Int
+    var onDismiss: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var selection = 0
     /// How far the photo has been dragged down; fades the shade as it goes.
     @State private var dragOffset: CGFloat = 0
+    @State private var isPresented = false
+    @State private var isDismissing = false
+    @State private var dismissingFromDrag = false
 
-    /// Shade opacity: nearly opaque, lighter as the photo is pulled away.
+    /// Pulled further than this, or flicked down, and the photo closes.
+    private static let closeDistance: CGFloat = 120
+
+    /// Shade opacity: fades seamlessly between 0 and 0.95 with zero hard floor.
     private var shadeOpacity: Double {
-        0.95 * max(0.25, 1 - Double(dragOffset) / 600)
+        guard isPresented, !isDismissing else { return 0 }
+        let progress = min(1, max(0, Double(dragOffset) / 360))
+        return 0.95 * (1 - progress)
+    }
+
+    private var photoScale: CGFloat {
+        if !isPresented || (isDismissing && !dismissingFromDrag) { return 0.94 }
+        return max(0.88, 1 - dragOffset / 2400)
+    }
+
+    private var photoOpacity: Double {
+        if !isPresented || (isDismissing && !dismissingFromDrag) { return 0 }
+        return 1
+    }
+
+    private var closeButtonOpacity: Double {
+        guard isPresented, !isDismissing else { return 0 }
+        return max(0, 1 - Double(dragOffset) / 80)
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            // Near-black (never pure #000), only slightly see-through.
-            Color(hex: 0x141311)
-                .opacity(shadeOpacity)
-                .ignoresSafeArea()
+        GeometryReader { geometry in
+            let fullHeight = geometry.size.height
+                + geometry.safeAreaInsets.top
+                + geometry.safeAreaInsets.bottom
 
-            TabView(selection: $selection) {
-                ForEach(images.indices, id: \.self) { index in
-                    ZoomablePhoto(data: images[index],
-                                  dragOffset: $dragOffset,
-                                  onClose: { dismiss() })
-                        .tag(index)
+            ZStack(alignment: .topTrailing) {
+                // Edge-to-edge shade that never translates; fades smoothly to 0.
+                Color(hex: 0x141311)
+                    .opacity(shadeOpacity)
+                    .ignoresSafeArea()
+
+                TabView(selection: $selection) {
+                    ForEach(images.indices, id: \.self) { index in
+                        ZoomablePhoto(
+                            data: images[index],
+                            onDragChanged: { distance in
+                                guard !isDismissing else { return }
+                                dragOffset = max(0, distance)
+                            },
+                            onDragEnded: { distance, velocity in
+                                guard !isDismissing else { return }
+                                if distance > Self.closeDistance || velocity > 900 {
+                                    animatedClose(offscreenDistance: fullHeight, fromDrag: true)
+                                } else {
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                                        dragOffset = 0
+                                    }
+                                }
+                            },
+                            onClose: {
+                                animatedClose(offscreenDistance: fullHeight, fromDrag: false)
+                            })
+                            .tag(index)
+                    }
                 }
-            }
-            .tabViewStyle(.page(indexDisplayMode: images.count > 1 ? .automatic : .never))
-            .ignoresSafeArea()
+                .tabViewStyle(.page(indexDisplayMode: images.count > 1 ? .automatic : .never))
+                .ignoresSafeArea()
+                .scaleEffect(photoScale)
+                .offset(y: dragOffset)
+                .opacity(photoOpacity)
 
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(Color(hex: 0xF6F4EF))
-                    .frame(width: 44, height: 44)
-                    .background(.ultraThinMaterial, in: Circle())
+                Button {
+                    animatedClose(offscreenDistance: fullHeight, fromDrag: false)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Color(hex: 0xF6F4EF))
+                        .frame(width: 44, height: 44)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .padding()
+                .opacity(closeButtonOpacity)
+                .accessibilityLabel("Close")
             }
-            .padding()
-            .opacity(dragOffset > 0 ? 0 : 1)
-            .accessibilityLabel("Close")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         // Our own shade replaces the cover's opaque background.
         .presentationBackground(.clear)
-        .onAppear { selection = min(max(startIndex, 0), max(images.count - 1, 0)) }
+        .onAppear {
+            selection = min(max(startIndex, 0), max(images.count - 1, 0))
+            withAnimation(.easeOut(duration: 0.2)) {
+                isPresented = true
+            }
+        }
+    }
+
+    private func animatedClose(offscreenDistance: CGFloat, fromDrag: Bool) {
+        guard !isDismissing else { return }
+        dismissingFromDrag = fromDrag
+        withAnimation(.easeOut(duration: 0.22)) {
+            isDismissing = true
+            if fromDrag {
+                dragOffset = max(dragOffset, max(offscreenDistance, 600))
+            }
+        } completion: {
+            if let onDismiss {
+                onDismiss()
+            } else {
+                dismiss()
+            }
+        }
     }
 }
 
@@ -1208,28 +1343,17 @@ struct PhotoViewer: View {
 /// Not zoomed, a drag down closes it; a tap on the space around it does not.
 struct ZoomablePhoto: View {
     let data: Data
-    @Binding var dragOffset: CGFloat
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: (CGFloat, CGFloat) -> Void
     let onClose: () -> Void
-
-    /// Pulled further than this, or flicked down, and the photo closes.
-    private let closeDistance: CGFloat = 120
 
     var body: some View {
         #if canImport(UIKit)
         if let image = UIImage(data: data) {
             ZoomableImageView(
                 image: image,
-                onDismissDrag: { distance in dragOffset = max(0, distance) },
-                onDismissDragEnd: { distance, velocity in
-                    if distance > closeDistance || velocity > 900 {
-                        onClose()
-                    } else {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                            dragOffset = 0
-                        }
-                    }
-                })
-                .offset(y: dragOffset)
+                onDismissDrag: onDragChanged,
+                onDismissDragEnd: onDragEnded)
                 .ignoresSafeArea()
                 .accessibilityElement()
                 .accessibilityLabel("Photo")
@@ -1407,15 +1531,34 @@ enum BottomEdgeTracker {
                           topInset: CGFloat, bottomInset: CGFloat) -> Bool {
         contentHeight + topInset + bottomInset > containerHeight + 1
     }
+
+    /// Highest valid vertical content offset for the scroll view.
+    static func maxOffsetY(contentHeight: CGFloat, containerHeight: CGFloat,
+                           topInset: CGFloat, bottomInset: CGFloat) -> CGFloat {
+        max(-topInset, contentHeight + bottomInset - containerHeight)
+    }
+
+    /// True when the viewport is parked past the end of the content (leaving
+    /// an empty blank gap below the last message after cards collapse or lazy
+    /// rows shrink) and needs clamping back into bounds.
+    static func isOverscrolledPastBottom(visibleMinY: CGFloat, visibleMaxY: CGFloat,
+                                         contentHeight: CGFloat, containerHeight: CGFloat,
+                                         topInset: CGFloat, bottomInset: CGFloat) -> Bool {
+        guard containerHeight > 0 else { return false }
+        if overflows(contentHeight: contentHeight, containerHeight: containerHeight,
+                     topInset: topInset, bottomInset: bottomInset) {
+            return visibleMaxY - bottomInset > contentHeight + 2
+        }
+        return visibleMinY > -topInset + 2
+    }
 }
 
 /// The chat's scroll view on iOS 18+.
 ///
-/// Scrolls with `ScrollPosition.scrollTo(edge: .bottom)`, which goes to the
-/// true end of the content however the lazy rows were estimated, rather than
-/// to a marker row that may not have been laid out yet. New content is
-/// followed by watching the content height, and only while the chat is
-/// taller than the screen - so a short chat never jumps as a reply appears.
+/// Tracks scroll geometry to follow growing replies smoothly, auto-clamps
+/// whenever shrinking content (e.g. resolved confirmation cards) leaves the
+/// viewport stuck past the end of the chat, and uses a smooth, interruptible
+/// glide when jumping to the bottom.
 @available(iOS 18, *)
 private struct FollowingScrollView<Content: View>: View {
     @Binding var isAtBottom: Bool
@@ -1425,16 +1568,22 @@ private struct FollowingScrollView<Content: View>: View {
     @ViewBuilder let content: Content
 
     @State private var position = ScrollPosition(edge: .bottom)
-    @State private var overflows = false
-    /// True while the animated jump to the end runs. Rows measured on the way
-    /// change the content height, and snapping to the end for each of those
-    /// cut into the animation and made it stutter.
-    @State private var isJumping = false
+    @State private var latestMetrics = Metrics()
+    @State private var scrollPhase: ScrollPhase = .idle
+    @State private var jumpGeneration = 0
+    @State private var activeJumpGeneration: Int?
+
+    private var isJumping: Bool { activeJumpGeneration != nil }
+    private var isUserTouching: Bool {
+        scrollPhase == .interacting || scrollPhase == .tracking
+    }
 
     private struct Metrics: Equatable {
-        var atBottom: Bool
-        var overflows: Bool
-        var contentHeight: CGFloat
+        var atBottom: Bool = true
+        var overflows: Bool = false
+        var isOverscrolled: Bool = false
+        var contentHeight: CGFloat = 0
+        var maxOffsetY: CGFloat = 0
     }
 
     var body: some View {
@@ -1446,43 +1595,96 @@ private struct FollowingScrollView<Content: View>: View {
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .scrollPosition($position)
         .onScrollGeometryChange(for: Metrics.self) { geometry in
-            Metrics(atBottom: BottomEdgeTracker.isAtBottom(
-                        visibleMaxY: geometry.visibleRect.maxY,
-                        contentHeight: geometry.contentSize.height,
-                        bottomInset: geometry.contentInsets.bottom),
-                    overflows: BottomEdgeTracker.overflows(
-                        contentHeight: geometry.contentSize.height,
-                        containerHeight: geometry.containerSize.height,
-                        topInset: geometry.contentInsets.top,
-                        bottomInset: geometry.contentInsets.bottom),
-                    contentHeight: geometry.contentSize.height)
+            let contentHeight = geometry.contentSize.height
+            let containerHeight = geometry.containerSize.height
+            let topInset = geometry.contentInsets.top
+            let bottomInset = geometry.contentInsets.bottom
+            return Metrics(
+                atBottom: BottomEdgeTracker.isAtBottom(
+                    visibleMaxY: geometry.visibleRect.maxY,
+                    contentHeight: contentHeight,
+                    bottomInset: bottomInset),
+                overflows: BottomEdgeTracker.overflows(
+                    contentHeight: contentHeight,
+                    containerHeight: containerHeight,
+                    topInset: topInset,
+                    bottomInset: bottomInset),
+                isOverscrolled: BottomEdgeTracker.isOverscrolledPastBottom(
+                    visibleMinY: geometry.visibleRect.minY,
+                    visibleMaxY: geometry.visibleRect.maxY,
+                    contentHeight: contentHeight,
+                    containerHeight: containerHeight,
+                    topInset: topInset,
+                    bottomInset: bottomInset),
+                contentHeight: contentHeight,
+                maxOffsetY: BottomEdgeTracker.maxOffsetY(
+                    contentHeight: contentHeight,
+                    containerHeight: containerHeight,
+                    topInset: topInset,
+                    bottomInset: bottomInset))
         } action: { old, new in
-            overflows = new.overflows
+            latestMetrics = new
             if new.atBottom != isAtBottom { isAtBottom = new.atBottom }
+
+            // If content shrank (e.g. confirmation buttons collapsed) while
+            // idle and left the viewport stranded in empty space past the end,
+            // smoothly pull it back into bounds without requiring a swipe.
+            if new.isOverscrolled, scrollPhase == .idle, !isJumping {
+                withAnimation(.smooth(duration: 0.25)) {
+                    position.scrollTo(edge: new.overflows ? .bottom : .top)
+                }
+                return
+            }
+
             // The content changed height while following - a reply grew, a
-            // row was added, or estimated rows were measured and came out
-            // shorter: keep exactly at the end, with no gap below it.
-            if new.contentHeight != old.contentHeight, isFollowing, new.overflows, !isJumping {
+            // row was added, or estimated rows were measured: keep at the end.
+            if new.contentHeight != old.contentHeight, isFollowing,
+               new.overflows, !isJumping, !isUserTouching {
                 position.scrollTo(edge: .bottom)
             }
         }
         .onScrollPhaseChange { _, phase in
+            scrollPhase = phase
             switch phase {
-            case .interacting: isFollowing = false
-            case .idle: if isAtBottom { isFollowing = true }
-            default: break
+            case .interacting, .tracking:
+                isFollowing = false
+                // Yield immediately to the user if a bottom jump was running.
+                if isJumping {
+                    activeJumpGeneration = nil
+                    jumpGeneration += 1
+                }
+            case .idle:
+                if isAtBottom { isFollowing = true }
+                if latestMetrics.isOverscrolled, !isJumping {
+                    withAnimation(.smooth(duration: 0.25)) {
+                        position.scrollTo(edge: latestMetrics.overflows ? .bottom : .top)
+                    }
+                }
+            default:
+                break
             }
         }
         .onChange(of: jumpRequest) { _, _ in
-            guard overflows else { return }
-            isJumping = true
-            withAnimation(.smooth(duration: 0.45)) {
-                position.scrollTo(edge: .bottom)
+            guard latestMetrics.overflows || latestMetrics.isOverscrolled else { return }
+            jumpGeneration += 1
+            let generation = jumpGeneration
+            activeJumpGeneration = generation
+            isFollowing = true
+            let targetEdge: Edge = latestMetrics.overflows ? .bottom : .top
+            withAnimation(.easeInOut(duration: 0.35)) {
+                position.scrollTo(edge: targetEdge)
             } completion: {
-                isJumping = false
-                // Rows measured during the glide may have moved the end a
-                // little; settle on it exactly, without a second animation.
-                position.scrollTo(edge: .bottom)
+                if activeJumpGeneration == generation {
+                    activeJumpGeneration = nil
+                }
+                guard jumpGeneration == generation, !isUserTouching else { return }
+                // Lazy rows measured during the glide may have shifted the end
+                // slightly; ease smoothly to the exact edge instead of snapping.
+                if !isAtBottom || latestMetrics.isOverscrolled {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        position.scrollTo(edge: latestMetrics.overflows ? .bottom : .top)
+                    }
+                }
             }
         }
     }

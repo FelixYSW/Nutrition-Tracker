@@ -150,9 +150,9 @@ struct OnboardingView: View {
                 SliderEntryRow(title: "Height", value: $input.heightCm,
                                range: 120...220, step: 1, unitLabel: "cm")
                     .appCard()
-                SliderEntryRow(title: "Current weight", value: $input.weightKg,
-                               range: 30...200, step: 0.5, unitLabel: "kg",
-                               fractionDigits: 1)
+                WeightPickerRow(title: "Current weight", value: $input.weightKg,
+                                range: 30...200, unitLabel: "kg",
+                                startsExpanded: false)
                     .appCard()
 
                 VStack(alignment: .leading, spacing: 16) {
@@ -164,9 +164,9 @@ struct OnboardingView: View {
                             }
                         }
                     if input.hasTargetWeight {
-                        SliderEntryRow(title: "Target weight", value: $input.targetWeightKg,
-                                       range: 30...200, step: 0.5, unitLabel: "kg",
-                                       fractionDigits: 1)
+                        WeightPickerRow(title: "Target weight", value: $input.targetWeightKg,
+                                        range: 30...200, unitLabel: "kg",
+                                        startsExpanded: false)
                     }
                 }
                 .appCard()

@@ -339,6 +339,64 @@ final class PhotoTimestampAndFixesTests: XCTestCase {
         XCTAssertEqual(rice.map(\.label), ["\u{00BD}\u{00D7}", "1\u{00D7}", "1\u{00BD}\u{00D7}", "2\u{00D7}"])
     }
 
+    // MARK: - Chat scroll clamping, collage layout, and weight picker
+
+    func testBottomEdgeTrackerDetectsOverscrollPastBottom() {
+        // Normal bottom of an overflowing chat: not overscrolled.
+        XCTAssertEqual(BottomEdgeTracker.maxOffsetY(contentHeight: 1000, containerHeight: 700,
+                                                    topInset: 0, bottomInset: 83), 383)
+        XCTAssertFalse(BottomEdgeTracker.isOverscrolledPastBottom(
+            visibleMinY: 383, visibleMaxY: 1083,
+            contentHeight: 1000, containerHeight: 700,
+            topInset: 0, bottomInset: 83))
+
+        // Confirmation cards shrank content from 1300 -> 1000 while viewport stayed at 683..1383.
+        XCTAssertTrue(BottomEdgeTracker.isOverscrolledPastBottom(
+            visibleMinY: 683, visibleMaxY: 1383,
+            contentHeight: 1000, containerHeight: 700,
+            topInset: 0, bottomInset: 83))
+
+        // Short chat that no longer overflows, stuck scrolled down at y = 200.
+        XCTAssertEqual(BottomEdgeTracker.maxOffsetY(contentHeight: 500, containerHeight: 700,
+                                                    topInset: 0, bottomInset: 83), 0)
+        XCTAssertTrue(BottomEdgeTracker.isOverscrolledPastBottom(
+            visibleMinY: 200, visibleMaxY: 900,
+            contentHeight: 500, containerHeight: 700,
+            topInset: 0, bottomInset: 83))
+        XCTAssertFalse(BottomEdgeTracker.isOverscrolledPastBottom(
+            visibleMinY: 0, visibleMaxY: 700,
+            contentHeight: 500, containerHeight: 700,
+            topInset: 0, bottomInset: 83))
+    }
+
+    func testSentPhotosRowSizesHaveNoOrphanRows() {
+        XCTAssertEqual(SentPhotos.rowSizes(for: 0), [])
+        XCTAssertEqual(SentPhotos.rowSizes(for: 1), [1])
+        XCTAssertEqual(SentPhotos.rowSizes(for: 2), [2])
+        XCTAssertEqual(SentPhotos.rowSizes(for: 3), [3])
+        XCTAssertEqual(SentPhotos.rowSizes(for: 4), [2, 2])
+        XCTAssertEqual(SentPhotos.rowSizes(for: 5), [2, 3])
+        XCTAssertEqual(SentPhotos.rowSizes(for: 6), [3, 3])
+        XCTAssertEqual(SentPhotos.rowSizes(for: 7), [2, 2, 3])
+        XCTAssertEqual(SentPhotos.rowSizes(for: 8), [2, 3, 3])
+        XCTAssertEqual(SentPhotos.rowSizes(for: 9), [3, 3, 3])
+        XCTAssertEqual(SentPhotos.rowSizes(for: 10), [2, 2, 3, 3])
+        for count in 2...12 {
+            let rows = SentPhotos.rowSizes(for: count)
+            XCTAssertEqual(rows.reduce(0, +), count)
+            XCTAssertTrue(rows.allSatisfy { $0 == 2 || $0 == 3 })
+        }
+    }
+
+    func testWeightPickerStepsPreciselyByZeroPointOne() {
+        let range = 30.0...200.0
+        XCTAssertEqual(WeightPickerRow.stepped(74.9, byTenths: 1, in: range), 75.0, accuracy: 0.0001)
+        XCTAssertEqual(WeightPickerRow.stepped(75.0, byTenths: -1, in: range), 74.9, accuracy: 0.0001)
+        XCTAssertEqual(WeightPickerRow.stepped(30.0, byTenths: -1, in: range), 30.0, accuracy: 0.0001)
+        XCTAssertEqual(WeightPickerRow.stepped(200.0, byTenths: 1, in: range), 200.0, accuracy: 0.0001)
+        XCTAssertEqual(WeightPickerRow.clampedTenths(.nan, in: range), 300)
+    }
+
     // MARK: - Helpers
 
     private func makeJPEG(exifDateTimeOriginal: String?, offset: String?) throws -> Data {
